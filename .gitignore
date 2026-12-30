@@ -1,0 +1,26 @@
+# Local state and Nix build outputs
+/.agents/
+/.aws/
+/.codex/
+.direnv/
+result
+result-*
+
+# Private inventory and credentials
+/private/
+/inventory/
+/secrets/
+.env
+.env.*
+*.key
+*.pem
+*.age
+*.wg.conf
+
+# OpenTofu state, variables and saved plans
+.terraform/
+*.tfstate*
+*.tfvars
+*.tfvars.json
+*.tfplan
+crash*.log
