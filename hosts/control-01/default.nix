@@ -7,8 +7,9 @@ in
     ../../modules/hetzner.nix
     (import ../../modules/ssh-policy.nix [ "admin" ])
   ];
+  age.rekey.hostPubkey = lib.trim (builtins.readFile ./host-age.pub);
   controlManagement = {
-    enable = lib.mkDefault false;
+    enable = true;
     workstationPublicKey = lib.trim (builtins.readFile ./workstation-wireguard.pub);
     rekeyFile = ../../secrets/control-wireguard.age;
   };
@@ -20,7 +21,6 @@ in
       (lib.trim (builtins.readFile ./admin-pq.pub))
     ];
   };
-  services.openssh.settings.AllowUsers = [ "admin" ];
   networking.hostName = "control-01";
   networking.firewall.allowedTCPPorts = [
     80
@@ -43,7 +43,4 @@ in
       reverse_proxy 127.0.0.1:8080
     '';
   };
-  warnings = [
-    "control-01 is for evaluation only. Configure DNS and administrative access before installation."
-  ];
 }

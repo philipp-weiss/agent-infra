@@ -33,7 +33,7 @@ link() {
   "${admin[@]}" ip link add "$iface" type wireguard
   created=true
   "${admin[@]}" ip addr add "$1/32" dev "$iface"
-  "${admin[@]}" ip link set "$iface" up
+  "${admin[@]}" ip link set "$iface" mtu 1280 up
   "${admin[@]}" ip route add "$2/32" dev "$iface"
 }
 listen_peer() {

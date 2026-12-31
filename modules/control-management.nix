@@ -31,6 +31,7 @@ in
     networking.wireguard.interfaces.wg-admin = {
       ips = [ "10.77.0.1/32" ];
       listenPort = 51820;
+      mtu = 1280;
       privateKeyFile = config.age.secrets.control-wireguard.path;
       peers = [
         {
@@ -49,7 +50,7 @@ in
     };
     services.openssh = {
       enable = true;
-      settings.AllowUsers = lib.mkForce [ "admin@10.77.0.2" ];
+      settings.AllowUsers = [ "admin@10.77.0.2" ];
     };
   };
 }

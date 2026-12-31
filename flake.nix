@@ -182,8 +182,7 @@
             host = self.nixosConfigurations.control-01.config;
             hs = host.services.headscale;
           in
-          assert !host.services.openssh.enable;
-          assert host.services.openssh.settings.AllowUsers == [ "admin" ];
+          assert host.controlManagement.enable;
           assert hs.enable && hs.address == "127.0.0.1";
           assert !(builtins.elem hs.port host.networking.firewall.allowedTCPPorts);
           pkgs.runCommand "check-headscale" { nativeBuildInputs = [ hs.package ]; } ''
@@ -199,16 +198,7 @@
         ssh =
           let
             keys = self.nixosConfigurations.sandbox-01.config.agentSandbox.ssh;
-            # Evaluate the future control SSH policy without enabling it on the host.
-            control =
-              (self.nixosConfigurations.control-01.extendModules {
-                modules = [
-                  {
-                    age.rekey.hostPubkey = "age1pq1test";
-                    controlManagement.enable = true;
-                  }
-                ];
-              }).config;
+            control = self.nixosConfigurations.control-01.config;
             settings = {
               enable = true;
               headscale = {
@@ -271,6 +261,7 @@
           assert
             map (peer: peer.allowedIPs) control.networking.wireguard.interfaces.wg-admin.peers
             == [ [ "10.77.0.2/32" ] ];
+          assert control.networking.wireguard.interfaces.wg-admin.mtu == 1280;
           assert !control.services.tailscale.enable;
           assert control.boot.kernel.sysctl."net.ipv4.ip_forward" == 0;
           assert control.services.openssh.settings.AuthenticationMethods == "publickey,publickey";
