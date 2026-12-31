@@ -1,6 +1,6 @@
 { lib, ... }:
 {
-  imports = [ ../../modules/hetzner.nix ];
+  imports = [ ../../modules/sandbox-platform.nix ];
   networking.hostName = "sandbox-01";
   agentSandbox = {
     enable = true;

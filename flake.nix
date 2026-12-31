@@ -60,6 +60,14 @@
           baseSandbox
         ];
       };
+      imageHost = nixpkgs.lib.nixosSystem {
+        inherit system;
+        modules = [
+          sandbox
+          projectSecrets
+          ./modules/sandbox-image.nix
+        ];
+      };
       testHost =
         settings:
         (nixpkgs.lib.nixosSystem {
@@ -75,7 +83,24 @@
         }).config;
     in
     {
-      packages.${system}.sandbox = cli;
+      packages.${system} = {
+        sandbox = cli;
+        sandbox-identity = import ./packages/sandbox-identity.nix { inherit pkgs; };
+        sandbox-image =
+          let
+            config = imageHost.config;
+          in
+          assert !config.services.openssh.enable && !config.services.tailscale.enable;
+          assert config.age.secrets == { };
+          import "${nixpkgs}/nixos/lib/make-disk-image.nix" {
+            inherit config pkgs;
+            inherit (nixpkgs) lib;
+            baseName = "sandbox-base";
+            partitionTableType = "hybrid";
+            format = "qcow2";
+            memSize = 2048;
+          };
+      };
       nixosModules.sandbox = sandbox;
       nixosConfigurations.control-01 = nixpkgs.lib.nixosSystem {
         inherit system;
@@ -92,7 +117,6 @@
       nixosConfigurations.sandbox-01 = nixpkgs.lib.nixosSystem {
         inherit system;
         modules = [
-          disko.nixosModules.disko
           sandbox
           projectSecrets
           ./hosts/sandbox-01
@@ -131,11 +155,67 @@
             pkgs.hcloud
             pkgs.nixfmt
             pkgs.opentofu
+            pkgs.python3
+            pkgs.qemu-utils
           ];
         };
 
       };
       checks.${system} = {
+        image-publication =
+          pkgs.runCommand "check-image-publication"
+            {
+              nativeBuildInputs = [
+                pkgs.python3
+                pkgs.shellcheck
+              ];
+            }
+            ''
+              python3 -B ${./infra/image}/test_publish.py
+              shellcheck ${./scripts/sandbox-image} ${./infra/image}/*.sh
+              bash ${./infra/image}/test-writer.sh ${./infra/image}/write-rescue.sh
+              touch "$out"
+            '';
+
+        sandbox-layout =
+          let
+            clone = self.nixosConfigurations.sandbox-01.config;
+            layout = cfg: {
+              inherit (cfg.fileSystems."/") device fsType autoResize;
+              esp = cfg.fileSystems."/boot".device;
+              espType = cfg.fileSystems."/boot".fsType;
+              espOptions = cfg.fileSystems."/boot".options;
+              inherit (cfg.boot) growPartition;
+              inherit (cfg.boot.loader.grub) devices efiSupport efiInstallAsRemovable;
+            };
+          in
+          assert layout imageHost.config == layout clone;
+          assert !(clone.system.build ? diskoScript);
+          assert self.nixosConfigurations.control-01.config.system.build ? diskoScript;
+          pkgs.runCommand "check-sandbox-layout" { } "touch $out";
+
+        sandbox-identity =
+          pkgs.runCommand "check-sandbox-identity"
+            { nativeBuildInputs = [ self.packages.${system}.sandbox-identity ]; }
+            ''
+              mkdir a b
+              sandbox-identity a
+              sandbox-identity b
+              for key in var/lib/agenix/host.agekey etc/ssh/ssh_host_mldsa44_ed25519_key; do
+                test "$(stat -c %a "a/$key")" = 600
+                if cmp -s "a/$key" "b/$key"; then exit 1; fi
+                sha256sum "a/$key" >> before
+              done
+              sandbox-identity a
+              sha256sum -c before
+              grep -q '^age1pq1' a/var/lib/agenix/host-age.pub
+              grep -q '^ssh-mldsa44-ed25519 ' a/etc/ssh/ssh_host_mldsa44_ed25519_key.pub
+              echo invalid > a/var/lib/agenix/host.agekey
+              if sandbox-identity a; then exit 1; fi
+              grep -qx invalid a/var/lib/agenix/host.agekey
+              touch "$out"
+            '';
+
         cli =
           pkgs.runCommand "check-sandbox-cli"
             {
@@ -234,13 +314,17 @@
               );
             ssh = host.services.openssh;
             ts = host.services.tailscale;
+            enroll = host.systemd.services.sandbox-enroll.script;
             fw = host.networking.firewall;
           in
           assert host.age.identityPaths == [ "/var/lib/agenix/host.agekey" ];
           assert ts.enable && !ts.openFirewall && ts.useRoutingFeatures == "none";
-          assert ts.authKeyFile == "/run/agenix/headscale-enrollment";
-          assert builtins.elem "--login-server=https://headscale.example.invalid" ts.extraUpFlags;
-          assert builtins.elem "--accept-routes=false" ts.extraUpFlags;
+          assert ts.authKeyFile == null;
+          assert builtins.elem "sandbox-enroll.service" host.systemd.services.sshd.requires;
+          assert builtins.elem "sandbox-enroll.service" host.systemd.services.sshd.after;
+          assert nixpkgs.lib.hasInfix "--auth-key=file:/run/agenix/headscale-enrollment" enroll;
+          assert nixpkgs.lib.hasInfix "https://headscale.example.invalid" enroll;
+          assert nixpkgs.lib.hasInfix "--accept-routes=false" enroll;
           assert host.age.secrets.headscale-enrollment.mode == "0400";
           assert host.age.secrets.headscale-enrollment.owner == "root";
           assert host.boot.kernel.sysctl."net.ipv4.ip_forward" == 0;
@@ -338,7 +422,7 @@
           '';
 
         format = pkgs.runCommand "check-nix-format" { } ''
-          ${pkgs.nixfmt}/bin/nixfmt --check ${./packages/sandbox.nix} ${./flake.nix} ${./modules/sandbox.nix} ${./modules/ssh.nix} ${./modules/ssh-policy.nix} ${./modules/agent-network.nix} ${./modules/control-management.nix} ${./hosts/sandbox-01/default.nix} ${./modules/disk.nix} ${./modules/hetzner.nix} ${./hosts/control-01/default.nix}
+          ${pkgs.nixfmt}/bin/nixfmt --check ${./packages/sandbox.nix} ${./packages/sandbox-identity.nix} ${./flake.nix} ${./modules/sandbox.nix} ${./modules/sandbox-image.nix} ${./modules/sandbox-platform.nix} ${./modules/ssh.nix} ${./modules/ssh-policy.nix} ${./modules/agent-network.nix} ${./modules/control-management.nix} ${./hosts/sandbox-01/default.nix} ${./modules/disk.nix} ${./modules/hetzner.nix} ${./hosts/control-01/default.nix}
           touch "$out"
         '';
       };

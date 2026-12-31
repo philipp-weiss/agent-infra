@@ -51,6 +51,12 @@ in
     users.users.admin.openssh.authorizedKeys.keys = cfg.adminKeys;
     users.users.dev.openssh.authorizedKeys.keys = cfg.devKeys;
 
+    # Require successful enrollment and role verification before accepting logins.
+    systemd.services.sshd = {
+      requires = [ "sandbox-enroll.service" ];
+      after = [ "sandbox-enroll.service" ];
+    };
+
     services.openssh = {
       enable = true;
       settings.AllowUsers = [

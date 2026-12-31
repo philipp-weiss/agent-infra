@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+unset HCLOUD_TOKEN
+exec nix develop -c python3 -B infra/image/publish.py "$@"

@@ -1,7 +1,7 @@
 # agent-infra
 
 A NixOS sandbox for each coding project. The initial flake provides a development
-shell and formatting check on x86_64 Linux. OpenTofu describes the controller VM. Sandbox provisioning is still planned.
+shell and formatting check on x86_64 Linux. OpenTofu describes the controller VM. See the [sandbox provisioning design](docs/sandbox-provisioning.md) for the planned workflow.
 
 ## Local development
 
@@ -113,6 +113,30 @@ off the tailnet it coordinates and cloud API credentials out of sandboxes.
   on `wg-admin`. Forwarding is disabled. Verify console recovery and test
   access with the tunnel up and down before relying on it.
 
+## Sandbox base image
+
+Build locally on x86_64 Linux with a KVM-capable Nix builder.
+
+```bash
+nix build .#sandbox-image
+ls -lh result/sandbox-base.qcow2
+```
+
+The image includes Herdr, Pi and the subagent extension. It uses a hybrid
+BIOS/UEFI disk with a growable ext4 root. The flake pins the build inputs.
+Boot partition contents can vary between builds.
+
+This is an offline template. SSH and Tailscale are disabled and the image
+declares no age secrets. On boot, `sandbox-identity.service` generates missing
+hybrid age and SSH host keys locally. It preserves existing keys and fails
+if either key is unreadable or has the wrong type. A deployed clone still
+needs its own hostname, enrollment and access configuration.
+Keep the original image unbooted. Use a disposable overlay for local tests.
+
+Run `./scripts/sandbox-image` for the offline image publication preview.
+See the [publication runbook](docs/sandbox-provisioning.md) for the separate
+billable candidate import, trust assumptions and cleanup.
+
 ## Sandbox host
 
 **Do not install sandbox-01 yet.** The current x86_64 Hetzner Cloud target
@@ -120,9 +144,10 @@ is for local evaluation. It has no SSH
 or tailnet access. The workstation public keys are staged in the host configuration. SSH remains disabled.
 
 - Check the target with `nix eval .#nixosConfigurations.sandbox-01.config.system.build.toplevel.drvPath`.
-- Verify the VM disk before installation. The disko layout assumes
-  `/dev/sda` and would replace its contents with GPT, a BIOS boot partition,
-  a 512 MiB EFI partition and an ext4 root filesystem.
+- Use a clone of the base image. Both profiles import
+  [sandbox-platform.nix](modules/sandbox-platform.nix) and mount the existing
+  `nixos` and `ESP` filesystems by label. Check for these labels and the
+  expected GRUB disk `/dev/sda` before activation. Never run Disko on a clone.
 - For enrollment, supply the
   settings below in `hosts/sandbox-01/default.nix` and arrange recovery
   access before removing the installation warning.
@@ -189,17 +214,29 @@ of Git, the Nix store and terminal history. The project explicitly pairs the Yub
 plugin descriptor with its hybrid `age1tagpq1` recipient. Forks must replace
 both public files before encrypting anything.
 
-Generate a unique native hybrid age identity on each VM using age 1.4 or newer.
-Keep it root-only at `/var/lib/agenix/host.agekey` (0600). Verify its
-`age1pq1` public recipient through the provider console and store only that
-recipient in `hosts/sandbox-01/host-age.pub`. SSH host keys are independent.
+For unattended first boot, initialize identities on the VM before activating
+the enrolled configuration. From an authenticated installer with a fresh
+clone mounted at `/mnt`, run the same initializer as root on the target.
+Check that `/mnt` is the intended root partition first.
+
+```bash
+mountpoint -q /mnt && nix run .#sandbox-identity -- /mnt
+```
+
+This step must precede agenix activation. A boot service alone runs too late
+to decrypt a first-boot secret. The private age identity stays at
+`/var/lib/agenix/host.agekey` (0600) on the clone. Retrieve only
+`/mnt/var/lib/agenix/host-age.pub` and
+`/mnt/etc/ssh/ssh_host_mldsa44_ed25519_key.pub` over the authenticated
+installation channel. Verify the age recipient and SSH fingerprint before
+rekeying or pinning. Never initialize keys on the shared template.
 
 Merge the following into the existing sandbox host settings after host enrollment. Replace the sample URL and workstation IPv4 address.
 The workstation address must match its actual Headscale assignment.
 
 ```nix
 {
-  age.rekey.hostPubkey = ./host-age.pub;
+  age.rekey.hostPubkey = lib.trim (builtins.readFile ./host-age.pub);
   agentSandbox = {
     headscale = {
       enable = true;
@@ -208,22 +245,26 @@ The workstation address must match its actual Headscale assignment.
     };
     ssh = {
       enable = true;
-      workstationIPv4 = "100.64.0.2";
+      workstationIPv4 = "100.64.0.1";
     };
   };
 }
 ```
 
 Run `agenix rekey -a` in the development shell. Review and stage only
-encrypted outputs. The VM reads the enrollment key from a root-only file.
+encrypted outputs. On the enrolled host, `sandbox-enroll.service` passes the
+root-only secret path to Tailscale and waits for connectivity. SSH startup
+requires the expected Headscale URL, exactly `tag:sandbox`, and disabled
+Tailscale SSH, DNS overrides and subnet route acceptance. An already
+connected client skips key use.
+Check the result with `systemctl status sandbox-enroll`.
 Use a fresh key for a replacement VM. Never clone enrolled client state.
 
 ## SSH authentication
 
-SSH remains disabled on both hosts pending key enrollment and recovery
-access. The shared policy requires ML-KEM-768 + X25519 key exchange and
+SSH remains disabled on the sandbox template. The shared policy requires ML-KEM-768 + X25519 key exchange and
 an ML-DSA-44 + Ed25519 host signature. Verify each host fingerprint over
-the provider console before trusting it.
+the authenticated installation channel before trusting it.
 
 Each account needs exactly two distinct public keys, one FIDO Ed25519 key
 with touch and user verification and one hybrid ML-DSA-44 + Ed25519 key.
