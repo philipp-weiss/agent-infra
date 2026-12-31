@@ -1,8 +1,10 @@
 # Working on agent-infra
 
 - Use terminal commands and keep changes scoped to the current setup step.
-- This repository is public. Use example data only. Keep real inventory,
-  credentials, private memory and OpenTofu state outside the repository.
+- This repository is public. Host definitions, reviewed public keys and
+  age ciphertext belong here. Check public keys for identifying comments.
+  Keep plaintext credentials, private keys, memory and OpenTofu state out.
+  Never stage a secret based on its file extension alone.
 - Protect secrets with YubiKey-backed agenix-rekey. Never forward a personal
   SSH agent into a sandbox or give agents infrastructure credentials.
 - Preserve one VM per project and a dedicated WireGuard network with no routes

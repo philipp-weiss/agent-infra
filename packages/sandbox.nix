@@ -1,0 +1,48 @@
+{ pkgs, hosts }:
+let
+  profiles = builtins.mapAttrs (
+    _: host:
+    let
+      cfg = host.config.agentSandbox;
+    in
+    {
+      platform = host.pkgs.stdenv.hostPlatform.system;
+      herdr = cfg.herdr.enable;
+      pi = cfg.pi.enable;
+      subagents = cfg.pi.herdrSubagents.enable;
+      ssh = cfg.ssh.enable;
+      headscale = cfg.headscale.enable or false;
+    }
+  ) hosts;
+  inventory = pkgs.writeText "sandbox-profiles.json" (builtins.toJSON profiles);
+in
+pkgs.writeShellApplication {
+  name = "sandbox";
+  runtimeInputs = [ pkgs.jq ];
+  text = ''
+    case "$*" in
+      ""|help|--help|-h)
+        echo "sandbox list                    List configured sandbox profiles"
+        echo "sandbox plan NAME [PROFILE]     Preview a new sandbox locally"
+        exit 0 ;;
+    esac
+    if [[ $1 == list && $# == 1 ]]; then
+      jq -r 'keys[]' ${inventory}
+    elif [[ $1 == plan && ( $# == 2 || $# == 3 ) ]]; then
+      name=$2
+      profile=''${3:-sandbox-01}
+      if [[ ! $name =~ ^[a-z]([a-z0-9-]{0,61}[a-z0-9])?$ ]]; then
+        echo "Use a lowercase hostname starting with a letter (max 63 characters)." >&2
+        exit 2
+      fi
+      jq -e --arg name "$name" --arg profile "$profile" '
+        if has($name) or $name == "control-01" then error("Name already configured")
+        elif has($profile) | not then error("Unknown sandbox profile")
+        else {name: $name, profile: $profile, settings: .[$profile], previewOnly: true}
+        end' ${inventory}
+    else
+      echo "Invalid command. Run sandbox --help." >&2
+      exit 2
+    fi
+  '';
+}

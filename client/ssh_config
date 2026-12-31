@@ -1,0 +1,34 @@
+Host control
+    HostName control-01
+    User admin
+    IdentityFile ~/.ssh/id_control_admin_mldsa44
+    IdentityFile ~/.ssh/id_control_admin
+    AddKeysToAgent 5m
+
+Host sandbox-admin
+    HostName sandbox-01
+    User admin
+    AddressFamily inet
+    IdentityFile ~/.ssh/id_sandbox_admin_mldsa44
+    IdentityFile ~/.ssh/id_sandbox_admin
+    AddKeysToAgent 10m
+
+Host sandbox-dev
+    HostName sandbox-01
+    User dev
+    IdentityFile ~/.ssh/id_sandbox_dev_mldsa44
+    IdentityFile ~/.ssh/id_sandbox_dev
+    AddKeysToAgent 1h
+
+Host *
+    IdentitiesOnly yes
+    ForwardAgent no
+    ControlMaster no
+    StrictHostKeyChecking yes
+    UserKnownHostsFile ~/.ssh/known_hosts_agent_infra
+    GlobalKnownHostsFile none
+    UpdateHostKeys no
+    PreferredAuthentications publickey
+    KexAlgorithms mlkem768x25519-sha256
+    HostKeyAlgorithms ssh-mldsa44-ed25519
+    PubkeyAcceptedAlgorithms ssh-mldsa44-ed25519,sk-ssh-ed25519@openssh.com

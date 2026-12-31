@@ -2,26 +2,309 @@
   description = "Project-specific NixOS sandboxes for coding agents";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.11";
+  inputs.unstable.url = "github:NixOS/nixpkgs/nixos-unstable";
+  inputs.pi-herdr-subagents = {
+    url = "github:oddlama/pi-herdr-subagents";
+    flake = false;
+  };
+
+  inputs.disko = {
+    url = "github:nix-community/disko";
+    inputs.nixpkgs.follows = "nixpkgs";
+  };
+  inputs.agenix = {
+    url = "github:ryantm/agenix";
+    inputs.nixpkgs.follows = "nixpkgs";
+  };
+  inputs.agenix-rekey = {
+    url = "github:oddlama/agenix-rekey";
+    inputs.nixpkgs.follows = "nixpkgs";
+  };
 
   outputs =
-    { nixpkgs, ... }:
+    {
+      self,
+      unstable,
+      pi-herdr-subagents,
+      disko,
+      nixpkgs,
+      agenix,
+      agenix-rekey,
+      ...
+    }:
     let
       system = "x86_64-linux";
       pkgs = nixpkgs.legacyPackages.${system};
+      cli = import ./packages/sandbox.nix {
+        inherit pkgs;
+        hosts = builtins.removeAttrs self.nixosConfigurations [ "control-01" ];
+      };
+      master = {
+        identity = "${./secrets/yubikey-identity.pub}";
+        pubkey = nixpkgs.lib.trim (builtins.readFile ./secrets/yubikey-recipient.pub);
+      };
+      projectSecrets = { config, ... }: {
+        age.rekey = {
+          masterIdentities = [ master ];
+          storageMode = "local";
+          localStorageDir = ./secrets + "/rekeyed/${config.networking.hostName}";
+          agePlugins = [ pkgs.age-plugin-yubikey ];
+        };
+      };
+      baseSandbox = import ./modules/sandbox.nix { inherit unstable pi-herdr-subagents; };
+      sandbox = {
+        imports = [
+          ./modules/agent-network.nix
+          agenix.nixosModules.default
+          agenix-rekey.nixosModules.default
+          baseSandbox
+        ];
+      };
+      testHost =
+        settings:
+        (nixpkgs.lib.nixosSystem {
+          inherit system;
+          modules = [
+            sandbox
+            projectSecrets
+            {
+              agentSandbox = settings;
+              system.stateVersion = "26.11";
+            }
+          ];
+        }).config;
     in
     {
+      packages.${system}.sandbox = cli;
+      nixosModules.sandbox = sandbox;
+      nixosConfigurations.control-01 = nixpkgs.lib.nixosSystem {
+        inherit system;
+        modules = [
+          disko.nixosModules.disko
+          ./hosts/control-01
+          { environment.systemPackages = [ cli ]; }
+        ];
+      };
+      nixosConfigurations.sandbox-01 = nixpkgs.lib.nixosSystem {
+        inherit system;
+        modules = [
+          disko.nixosModules.disko
+          sandbox
+          projectSecrets
+          ./hosts/sandbox-01
+        ];
+      };
+      agenix-rekey = agenix-rekey.configure {
+        userFlake = self;
+        nixosConfigurations = nixpkgs.lib.filterAttrs (
+          _: host: host.config ? age.rekey
+        ) self.nixosConfigurations;
+        systems = [ system ];
+      };
+
       formatter.${system} = pkgs.nixfmt;
 
       devShells.${system}.default = pkgs.mkShellNoCC {
         packages = [
+          (pkgs.extend agenix-rekey.overlays.default).agenix-rekey
+          pkgs.age
+          pkgs.age-plugin-yubikey
           pkgs.git
           pkgs.nixfmt
         ];
       };
 
-      checks.${system}.format = pkgs.runCommand "check-nix-format" { } ''
-        ${pkgs.nixfmt}/bin/nixfmt --check ${./flake.nix}
-        touch "$out"
-      '';
+      checks.${system} = {
+        cli =
+          pkgs.runCommand "check-sandbox-cli"
+            {
+              nativeBuildInputs = [
+                cli
+                pkgs.jq
+              ];
+            }
+            ''
+              sandbox list | grep -Fx sandbox-01
+              sandbox plan demo | jq -e '.previewOnly and .settings.subagents'
+              for bad in control-01 sandbox-01 ../escape; do
+                if sandbox plan "$bad"; then exit 1; fi
+              done
+              if sandbox plan demo missing; then exit 1; fi
+              touch "$out"
+            '';
+
+        recipients =
+          assert nixpkgs.lib.hasPrefix "age1tagpq1" master.pubkey;
+          pkgs.runCommand "check-pq-recipients"
+            {
+              nativeBuildInputs = [
+                pkgs.age
+                pkgs.rage
+                pkgs.age-plugin-yubikey
+              ];
+            }
+            ''
+              for tool in age rage; do
+                echo probe | "$tool" -r "${master.pubkey}" > probe.age
+                grep -aq '^-> mlkem768p256tagv2 ' probe.age
+              done
+              age-keygen -o test.key 2>/dev/null
+              age-keygen -y test.key > test.pub
+              grep -q '^age1pq1' test.pub
+              echo probe | rage -R test.pub > host.age
+              age -d -i test.key host.age | grep -qx probe
+              touch "$out"
+            '';
+
+        headscale =
+          let
+            host = self.nixosConfigurations.control-01.config;
+            hs = host.services.headscale;
+          in
+          assert !host.services.openssh.enable;
+          assert host.services.openssh.settings.AllowUsers == [ "admin" ];
+          assert hs.enable && hs.address == "127.0.0.1";
+          assert !(builtins.elem hs.port host.networking.firewall.allowedTCPPorts);
+          pkgs.runCommand "check-headscale" { nativeBuildInputs = [ hs.package ]; } ''
+            export HOME="$TMPDIR"
+            # Headscale initializes its state even when validating configuration.
+            sed "s|/var/lib/headscale|$TMPDIR|g;s|/run/headscale|$TMPDIR|g" ${hs.configFile} > test.yaml
+            headscale configtest -c test.yaml
+            headscale policy check --force --bypass-grpc-and-access-database-directly \
+              -c test.yaml -f ${hs.settings.policy.path}
+            touch "$out"
+          '';
+
+        ssh =
+          let
+            keys = self.nixosConfigurations.sandbox-01.config.agentSandbox.ssh;
+            # Evaluate the future control SSH policy without enabling it on the host.
+            control =
+              (self.nixosConfigurations.control-01.extendModules {
+                modules = [ { services.openssh.enable = true; } ];
+              }).config;
+            settings = {
+              enable = true;
+              headscale = {
+                enable = true;
+                serverURL = "https://headscale.example.invalid";
+                rekeyFile = ./flake.nix;
+              };
+              ssh.workstationIPv4 = "100.64.0.2";
+              ssh.enable = true;
+              ssh.adminKeys = keys.adminKeys;
+              ssh.devKeys = keys.devKeys;
+            };
+            host = testHost settings;
+            policyFails =
+              cfg:
+              builtins.any (
+                a:
+                !a.assertion
+                && (
+                  nixpkgs.lib.hasPrefix "Each SSH role" a.message
+                  || nixpkgs.lib.hasPrefix "Extra SSH key sources" a.message
+                )
+              ) cfg.assertions;
+            withAdminKeys =
+              adminKeys:
+              testHost (
+                settings
+                // {
+                  ssh = settings.ssh // {
+                    inherit adminKeys;
+                  };
+                }
+              );
+            ssh = host.services.openssh;
+            ts = host.services.tailscale;
+            fw = host.networking.firewall;
+          in
+          assert host.age.identityPaths == [ "/var/lib/agenix/host.agekey" ];
+          assert ts.enable && !ts.openFirewall && ts.useRoutingFeatures == "none";
+          assert ts.authKeyFile == "/run/agenix/headscale-enrollment";
+          assert builtins.elem "--login-server=https://headscale.example.invalid" ts.extraUpFlags;
+          assert builtins.elem "--accept-routes=false" ts.extraUpFlags;
+          assert host.age.secrets.headscale-enrollment.mode == "0400";
+          assert host.age.secrets.headscale-enrollment.owner == "root";
+          assert host.boot.kernel.sysctl."net.ipv4.ip_forward" == 0;
+          assert host.boot.kernel.sysctl."net.ipv6.conf.all.forwarding" == 0;
+          assert ssh.enable && !ssh.openFirewall && !ssh.authorizedKeysInHomedir;
+          assert
+            ssh.settings.AllowUsers == [
+              "admin@100.64.0.2"
+              "dev"
+            ];
+          assert !(policyFails control);
+          assert control.services.openssh.settings.AuthenticationMethods == "publickey,publickey";
+          assert !(builtins.elem 22 control.networking.firewall.allowedTCPPorts);
+          assert !(policyFails host);
+          assert policyFails (withAdminKeys [ (builtins.head keys.adminKeys) ]);
+          assert policyFails (withAdminKeys [
+            (builtins.head keys.adminKeys)
+            (builtins.head keys.devKeys)
+          ]);
+          assert policyFails (withAdminKeys (keys.adminKeys ++ keys.devKeys));
+          assert policyFails (withAdminKeys [
+            (builtins.head keys.adminKeys)
+            (builtins.elemAt keys.devKeys 1)
+          ]);
+          assert ssh.settings.AuthenticationMethods == "publickey,publickey";
+          assert ssh.settings.KexAlgorithms == [ "mlkem768x25519-sha256" ];
+          assert ssh.settings.HostKeyAlgorithms == "ssh-mldsa44-ed25519";
+          assert map (k: k.type) ssh.hostKeys == [ "mldsa44-ed25519" ];
+          assert ssh.settings.PubkeyAcceptedAlgorithms == "sk-ssh-ed25519@openssh.com,ssh-mldsa44-ed25519";
+          assert ssh.settings.DisableForwarding;
+          assert ssh.settings.PubkeyAuthOptions == "touch-required verify-required";
+          assert
+            nixpkgs.lib.intersectLists
+              self.nixosConfigurations.control-01.config.users.users.admin.openssh.authorizedKeys.keys
+              (keys.adminKeys ++ keys.devKeys) == [ ];
+          assert host.users.users.admin.openssh.authorizedKeys.keys == settings.ssh.adminKeys;
+          assert host.users.users.dev.openssh.authorizedKeys.keys == settings.ssh.devKeys;
+          assert fw.enable && fw.interfaces.tailscale0.allowedTCPPorts == [ 22 ];
+          assert !(builtins.elem 22 fw.allowedTCPPorts);
+          host.environment.etc."ssh/sshd_config".source;
+
+        sandbox =
+          let
+            host = testHost { enable = true; };
+          in
+          assert !((testHost { }).users.users ? dev);
+          assert !((testHost { }).users.users ? admin);
+          assert host.users.users.admin.extraGroups == [ "wheel" ];
+          assert host.security.sudo.enable;
+          assert builtins.any (
+            rule:
+            rule.users == [ "admin" ]
+            && builtins.any (cmd: cmd.command == "ALL" && builtins.elem "NOPASSWD" cmd.options) rule.commands
+          ) host.security.sudo.extraRules;
+          assert host.users.users.dev.isNormalUser;
+          assert host.users.users.dev.extraGroups == [ ];
+          assert !host.services.openssh.enable;
+          assert builtins.elem "d /home/dev/workspace 0700 dev dev -" host.systemd.tmpfiles.rules;
+          pkgs.runCommand "check-sandbox" { } "touch $out";
+
+        tools =
+          let
+            users = self.nixosConfigurations.sandbox-01.config.users.users;
+            tools = users.dev.packages;
+          in
+          assert builtins.all (tool: !(builtins.elem tool users.admin.packages)) tools;
+          pkgs.runCommand "check-sandbox-tools" { nativeBuildInputs = tools; } ''
+            export HOME="$TMPDIR"
+            herdr --version
+            hc --version
+            pi --version
+            echo '{"type":"get_commands"}' | HC_TERMINAL_ID=t1 pi --mode rpc --no-session > commands.json
+            grep -q '"name":"subagents"' commands.json
+            touch "$out"
+          '';
+
+        format = pkgs.runCommand "check-nix-format" { } ''
+          ${pkgs.nixfmt}/bin/nixfmt --check ${./packages/sandbox.nix} ${./flake.nix} ${./modules/sandbox.nix} ${./modules/ssh.nix} ${./modules/ssh-policy.nix} ${./modules/agent-network.nix} ${./hosts/sandbox-01/default.nix} ${./modules/disk.nix} ${./modules/hetzner.nix} ${./hosts/control-01/default.nix}
+          touch "$out"
+        '';
+      };
     };
 }

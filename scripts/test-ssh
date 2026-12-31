@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+# Test the generated SSH policy over local pipes, without a listening port.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+case "${1:---offline}" in
+  --offline|sandbox-dev) ;;
+  *) echo "Usage: $0 [--offline|sandbox-dev]" >&2; exit 2 ;;
+esac
+umask 077
+tmp=$(mktemp -d "$HOME/.ssh/agent-test.XXXXXXXX")
+trap 'rm -rf -- "$tmp"' EXIT
+policy=$(nix build --no-link --print-out-paths .#checks.x86_64-linux.ssh)
+sshd=$(command -v sshd)
+ssh-keygen -q -t mldsa44-ed25519 -N '' -f "$tmp/host"
+echo "sandbox-01 $(cat "$tmp/host.pub")" > "$tmp/known"
+sed -e '/^AllowUsers /d' -e '/^UsePAM /d' -e '/^AuthorizedKeysFile /d' -e '/^HostKey /d' "$policy" > "$tmp/config"
+cat >> "$tmp/config" <<CONFIG
+AllowUsers $(id -un)
+UsePAM no
+AuthorizedKeysFile $tmp/keys
+HostKey $tmp/host
+ForceCommand echo verified
+PermitTTY no
+CONFIG
+opts=(-T -o "ProxyCommand=$sshd -i -e -f $tmp/config" -o "UserKnownHostsFile=$tmp/known" -o IdentityAgent=none -o AddKeysToAgent=no -l "$(id -un)")
+ssh-keygen -q -t mldsa44-ed25519 -N '' -f "$tmp/probe"
+cat "$tmp/probe.pub" hosts/sandbox-01/workstation.pub > "$tmp/keys"
+if ssh -v -F /dev/null "${opts[@]}" -o BatchMode=yes -o IdentitiesOnly=yes -i "$tmp/probe" sandbox-01 true > "$tmp/out" 2>"$tmp/log"; then
+  echo "Unexpected single-key login" >&2
+  exit 1
+fi
+if ! grep -q 'partial success' "$tmp/log" || ! grep -q 'Permission denied (publickey)' "$tmp/log"; then
+  tail -15 "$tmp/log" >&2
+  exit 1
+fi
+echo "PASS: one valid hybrid key was accepted but did not grant access."
+if [[ ${1:-} == sandbox-dev ]]; then
+  cat hosts/sandbox-01/{dev-pq,workstation}.pub > "$tmp/keys"
+  ssh -F client/ssh_config "${opts[@]}" sandbox-dev true | grep -Fx verified
+  echo "PASS: both sandbox-dev signatures verified."
+fi

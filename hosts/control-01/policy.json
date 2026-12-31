@@ -1,0 +1,15 @@
+{
+  "tagOwners": {
+    "tag:workstation": [],
+    "tag:phone": [],
+    "tag:sandbox": []
+  },
+  "acls": [
+    {
+      "action": "accept",
+      "proto": "tcp",
+      "src": ["tag:workstation", "tag:phone"],
+      "dst": ["tag:sandbox:22"]
+    }
+  ]
+}

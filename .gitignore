@@ -9,13 +9,24 @@ result-*
 # Private inventory and credentials
 /private/
 /inventory/
-/secrets/
 .env
 .env.*
 *.key
 *.pem
 *.age
+wg*.conf
 *.wg.conf
+id_*
+ssh_host_*_key
+!*.pub
+
+# Only public descriptors and age ciphertext in the secrets tree.
+/secrets/**
+!/secrets/**/
+!/secrets/yubikey-identity.pub
+!/secrets/yubikey-recipient.pub
+!/secrets/*.age
+!/secrets/rekeyed/*/*.age
 
 # OpenTofu state, variables and saved plans
 .terraform/
@@ -23,4 +34,7 @@ result-*
 *.tfvars
 *.tfvars.json
 *.tfplan
+*.tfvars.json.backup
+*.tfstate.d/
+*.tfplan.json
 crash*.log
