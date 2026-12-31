@@ -36,6 +36,31 @@ lsblk -o NAME,MODEL,SERIAL,SIZE,TYPE,FSTYPE,MOUNTPOINTS
 nix build --no-link --print-out-paths .#nixosConfigurations.control-01.config.system.build.diskoScript
 ```
 
+### Optional SSH session from WSL
+
+After verifying the revision, start the temporary SSH server in the live
+ISO console as root from the checkout. This does not touch the target disk.
+
+```sh
+nix develop .#bootstrap -c ./scripts/control-enroll installer
+```
+
+Leave it running. In WSL use the temporary WireGuard public key printed
+in the console and the VM's public IPv4 address.
+
+```sh
+nix develop .#bootstrap -c ./scripts/control-enroll ssh SERVER_IPV4 TEMPORARY_PEER
+```
+
+Compare the SSH SHA256 fingerprint with the console before accepting.
+The live ISO login is `nixos` with the two controller admin keys. Use
+`sudo -i` and return to the original checkout for installer work.
+No public SSH rule is needed. The listener binds to 10.77.0.1:2222.
+Exit SSH and press Ctrl+C in the web console before starting the separate
+recipient transfer below. Both helpers use the same temporary interface.
+
+### Disk preparation
+
 Compare the hash with the workstation. Confirm this is the new VM and
 `/dev/sda` is the disposable system disk. **Running the printed disko
 script erases the target disk.** Stop on any mismatch. Only after explicit

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Exchange only the public age recipient over a temporary point-to-point link.
+# Temporary point-to-point access to the live installer.
 set -euo pipefail
 umask 077
 cd "$(dirname "$0")/.."
@@ -9,10 +9,21 @@ client=10.77.0.2
 port=8123
 admin=()
 opened=false
+udp_open=false
+udp_rule=(-p udp --dport 51820 -m comment --comment wg-enroll -j ACCEPT)
 created=false
-tmp=$(mktemp -d)
+if [[ ${1:-} == installer ]]; then
+  if [[ $EUID != 0 ]] || ! mountpoint -q /iso; then
+    echo "Requires root on the live ISO." >&2
+    exit 1
+  fi
+  tmp=$(mktemp -d /run/wg-enroll.XXXXXXXX)
+else
+  tmp=$(mktemp -d)
+fi
 cleanup() {
   if $opened; then iptables -D INPUT "${rule[@]}" || true; fi
+  if $udp_open; then iptables -D INPUT "${udp_rule[@]}" || true; fi
   if $created; then "${admin[@]}" ip link del "$iface" || true; fi
   rm -rf -- "$tmp"
 }
@@ -25,7 +36,73 @@ link() {
   "${admin[@]}" ip link set "$iface" up
   "${admin[@]}" ip route add "$2/32" dev "$iface"
 }
+listen_peer() {
+  link "$server" "$client"
+  wg genkey | wg set "$iface" private-key /dev/stdin listen-port 51820 \
+    peer "$(cat hosts/control-01/workstation-wireguard.pub)" allowed-ips "$client/32"
+  rule=(-i "$iface" -s "$client" -d "$server" -p tcp --dport "$port" -j ACCEPT)
+  iptables -I INPUT "${udp_rule[@]}"
+  udp_open=true
+  iptables -I INPUT "${rule[@]}"
+  opened=true
+}
+connect_peer() {
+  sudo -v
+  admin=(sudo)
+  link "$client" "$server"
+  age -d -i secrets/yubikey-identity.pub secrets/workstation-wireguard.age |
+    sudo "$(command -v wg)" set "$iface" private-key /dev/stdin peer "$3" endpoint "$2:51820" allowed-ips "$server/32"
+}
+installer_config() {
+  ssh-keygen -q -t mldsa44-ed25519 -N '' -f "$tmp/host"
+  cat hosts/control-01/{admin-pq,admin}.pub > "$tmp/keys"
+  # sshd reads authorized keys with the permissions of the live ISO user.
+  chmod 711 "$tmp"
+  chmod 644 "$tmp/keys"
+  cat > "$tmp/sshd.conf" <<CONFIG
+ListenAddress $server
+Port 2222
+PidFile $tmp/sshd.pid
+HostKey $tmp/host
+AuthorizedKeysFile $tmp/keys
+AllowUsers nixos@$client
+UsePAM yes
+PermitRootLogin no
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+AuthenticationMethods publickey,publickey
+PubkeyAuthOptions touch-required verify-required
+PubkeyAcceptedAlgorithms sk-ssh-ed25519@openssh.com,ssh-mldsa44-ed25519
+KexAlgorithms mlkem768x25519-sha256
+HostKeyAlgorithms ssh-mldsa44-ed25519
+DisableForwarding yes
+CONFIG
+  "$(command -v sshd)" -t -f "$tmp/sshd.conf"
+}
 case ${1:-} in
+  check)
+    installer_config
+    ;;
+  installer)
+    id nixos >/dev/null
+    installer_config
+    port=2222
+    listen_peer
+    printf 'Temporary peer: %s\n' "$(wg show "$iface" public-key)"
+    ssh-keygen -lf "$tmp/host.pub"
+    echo "Keep this console open. Press Ctrl+C here to stop the tunnel."
+    "$(command -v sshd)" -D -e -f "$tmp/sshd.conf"
+    ;;
+  ssh)
+    if [[ $# != 3 || ! $2 =~ ^[0-9.]+$ || ! $3 =~ ^[a-zA-Z0-9+/]{43}=$ ]]; then
+      echo "Usage: $0 ssh SERVER_IPV4 TEMPORARY_PEER" >&2
+      exit 2
+    fi
+    connect_peer "$@"
+    ssh -F client/ssh_config -l nixos -p 2222 -o HostKeyAlias=installer \
+      -o "UserKnownHostsFile=$tmp/known" -o StrictHostKeyChecking=ask \
+      -o IdentityAgent=none -o AddKeysToAgent=no -o ConnectTimeout=15 control
+    ;;
   console)
     if [[ $EUID != 0 || ! -e /run/current-system ]] || ! mountpoint -q /mnt; then
       echo "Run as root from the NixOS installer after mounting the target at /mnt." >&2
@@ -38,12 +115,7 @@ case ${1:-} in
     fi
     age-keygen -y "$identity" > "$tmp/recipient"
     grep -q '^age1pq1' "$tmp/recipient"
-    link "$server" "$client"
-    wg genkey | wg set "$iface" private-key /dev/stdin listen-port 51820 \
-      peer "$(cat hosts/control-01/workstation-wireguard.pub)" allowed-ips "$client/32"
-    rule=(-i "$iface" -s "$client" -d "$server" -p tcp --dport "$port" -j ACCEPT)
-    iptables -I INPUT "${rule[@]}"
-    opened=true
+    listen_peer
     printf 'Temporary peer: %s\nRecipient digest: ' "$(wg show "$iface" public-key)"
     sha256sum < "$tmp/recipient"
     echo "Waiting up to 10 minutes for the workstation."
@@ -56,11 +128,7 @@ case ${1:-} in
     }
     target=hosts/control-01/host-age.pub
     [[ ! -e $target ]] || { echo "Recipient already exists." >&2; exit 1; }
-    sudo -v
-    admin=(sudo)
-    link "$client" "$server"
-    age -d -i secrets/yubikey-identity.pub secrets/workstation-wireguard.age |
-      sudo wg set "$iface" private-key /dev/stdin peer "$3" endpoint "$2:51820" allowed-ips "$server/32"
+    connect_peer "$@"
     timeout 20 nc -d "$server" "$port" | head -c 4096 > "$tmp/recipient"
     printf '%s  %s\n' "$4" "$tmp/recipient" | sha256sum -c -
     grep -Eq '^age1pq1[a-z0-9]+$' "$tmp/recipient"
@@ -68,5 +136,5 @@ case ${1:-} in
     (set -C; cat "$tmp/recipient" > "$target")
     echo "Verified $target. Review before staging."
     ;;
-  *) echo "Use console or receive. See infra/control/INSTALL.md." >&2; exit 2 ;;
+  *) echo "Use installer, ssh, console or receive. See infra/control/INSTALL.md." >&2; exit 2 ;;
 esac

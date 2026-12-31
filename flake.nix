@@ -116,6 +116,7 @@
             iproute2
             iptables
             netcat-openbsd
+            openssh
             shellcheck
             wireguard-tools
           ];
