@@ -1,26 +1,64 @@
 # Sandbox provisioning design
 
-Image publication has an offline preview and a live path awaiting a cloud
-trial. Project creation below is still a proposal. The controller coordinates
+Image publication runs on `control-01`. The live path awaits a cloud trial. Project creation below is still a proposal. The controller coordinates
 jobs and WSL authorizes them with the YubiKey. No personal SSH agent,
 Hetzner token or Headscale admin credential enters a sandbox.
 
 ## Publish an image once per release
 
-From WSL run `./scripts/sandbox-image` for an offline preview. It builds
-the locked flake, checks the standalone QCOW2, converts it to a temporary
-sparse raw file and prints both digests. Allow space for the raw image.
-The preview does not decrypt credentials or contact Hetzner.
+### Controller preview
+
+Deploy the controller from a reviewed Git revision. The installed command
+uses that exact revision of the public flake. A dirty source has no release
+revision and cannot publish. No checkout, OpenTofu state, SSH agent forwarding
+or workstation image transfer is needed on the controller.
+
+Connect over the existing management WireGuard link with `./agent-ssh control`.
+In the controller shell run these separately.
+
+```bash
+sudo sandbox-image --check
+sudo sandbox-image
+```
+
+The check reports the revision, available memory, disk space and credential
+presence. The preview builds with one Nix job and one core, verifies QCOW2,
+converts it to a temporary sparse raw file and prints both digests. Allow for
+Nix downloads and build scratch space on the same filesystem as the output.
+The preview can fetch from GitHub and Nix caches. It needs no Hetzner token.
+
+### Provision the publisher credential once
+
+Use a separate read/write token for the dedicated agent project. Keep the
+workstation OpenTofu credential local. Treat controller root access as
+access to this project's cloud resources. A separate token allows independent
+revocation. The YubiKey protects rekeying, and the running controller can read
+the decrypted token without a YubiKey prompt.
+
+On WSL, from a clean checkout, run `./scripts/control-token store-publisher`.
+Enter the new token at the hidden prompt only. The helper encrypts to the
+YubiKey recipient and refuses to overwrite an existing file. Clear the
+clipboard. Review the encrypted output before making it visible to the flake.
+
+```bash
+git add -N secrets/image-publisher-token.age
+nix develop -c agenix rekey -a
+```
+
+Review the master ciphertext and the generated ciphertext under
+`secrets/rekeyed/control-01/` before staging either. Commit them together
+and deploy the pinned controller revision. The token must be root-owned
+with mode 0400 at `/run/agenix/image-publisher-token`. Without it the
+controller still builds and previews images, but refuses publication.
 
 ### Candidate publication
 
-Use a clean checkout of a reviewed revision after local boot tests.
-Connect `wg-admin`, check the controller is running, and keep the YubiKey
-attached. The existing `infra/control` OpenTofu state and encrypted local
-API token must be available. Run only one import at a time.
+After local boot tests, start an interactive session on `control-01`.
+Keep the SSH session open until cleanup finishes. A local lock serializes
+imports. Check the printed revision and digests before confirming.
 
 ```bash
-./scripts/sandbox-image --apply
+sudo sandbox-image --apply
 ```
 
 Typing `publish` authorizes billable resources and temporary controller
@@ -28,9 +66,9 @@ network attachment. The importer uses a dedicated network
 (`10.247.93.0/24`) and requires a controller without other Hetzner private
 network attachments. Confirm the range is unused before applying.
 
-1. WSL checks the project controller IP against OpenTofu. The pinned
-   management SSH session generates a temporary SSH key on the controller
-   under its runtime directory. Only the public key goes to the API.
+1. Match the controller ID from the Hetzner API to the instance ID from
+   local metadata. Generate a temporary SSH key under `/run` on the controller.
+   Only the public key goes to the API.
 2. Create a powered-off CX23 in fsn1 with a deny-inbound public firewall.
    Attach the builder and controller to the temporary network. Arm Rescue
    before powering on. The Debian image must never boot.
@@ -43,10 +81,10 @@ network attachments. Confirm the range is unused before applying.
    Never fall back to public SSH.
 4. Rescue checks its metadata ID and name, RAM root, inactive swap, and
    exactly one unmounted disk at `/dev/sda`. It overwrites that disposable
-   disk and checks the written byte range against the WSL SHA-256 digest.
+   disk and checks the written byte range against the controller's SHA-256 digest.
 5. Power off, snapshot, and verify the source server and architecture.
    The importer records a candidate under
-   `~/.local/state/agent-infra/images/`. A separate clone boot test must
+   `/var/lib/agent-infra/images/`. A separate clone boot test must
    pass before using the snapshot for projects.
 
 The importer attempts to detach the controller and delete its own temporary

@@ -1,6 +1,7 @@
 """Publish a single candidate snapshot. No API calls in preview mode."""
 import argparse
 from contextlib import ExitStack
+import fcntl
 import hashlib
 import json
 import os
@@ -10,12 +11,16 @@ import secrets
 import select
 import shlex
 import shutil
+import socket
 import ssl
+import stat
 import subprocess as sp
 import sys
 import tempfile
 
 HERE = Path(__file__).resolve().parent
+TOKEN = Path("/run/agenix/image-publisher-token")
+INVENTORY = Path("/var/lib/agent-infra/images")
 SUBNET = "10.247.93.0/24"
 CONTROL_IP = "10.247.93.2"
 BUILDER_IP = "10.247.93.3"
@@ -35,19 +40,41 @@ def checksum(path):
         return hashlib.file_digest(f, "sha256").hexdigest()
 
 
-def prepare(directory):
-    revision = read("git", "rev-parse", "HEAD")
-    dirty = bool(read("git", "status", "--porcelain"))
-    out = read("nix", "build", "--no-link", "--print-out-paths", ".#sandbox-image")
+def check_controller():
+    require(socket.gethostname() == "control-01", "Run on control-01 only")
+    require(os.geteuid() == 0, "Use sudo sandbox-image on control-01")
+
+
+def check_token(path):
+    info = path.stat()
+    require(stat.S_ISREG(info.st_mode) and info.st_uid == 0 and stat.S_IMODE(info.st_mode) == 0o400,
+            "Expected a root-owned 0400 agenix token")
+
+
+def capacity():
+    memory = dict(line.split(":", 1) for line in Path("/proc/meminfo").read_text().splitlines())
+    return dict(nix_free_gib=round(shutil.disk_usage("/nix").free / 2**30, 2),
+                state_free_gib=round(shutil.disk_usage("/var/lib").free / 2**30, 2),
+                available_ram_mib=int(memory["MemAvailable"].split()[0]) // 1024)
+
+
+def prepare(directory, revision):
+    require(re.fullmatch("[0-9a-f]{40}", revision), "Deploy from a pinned, clean Git revision")
+    out = read("nix", "--extra-experimental-features", "nix-command flakes",
+               "build", "--max-jobs", "1", "--cores", "1", "--no-write-lock-file",
+               "--out-link", directory / "image",
+               "--print-out-paths", f"github:philipp-weiss/agent-infra/{revision}#sandbox-image")
     image = Path(out) / "sandbox-base.qcow2"
     info = json.loads(read("qemu-img", "info", "--output=json", image))
     require(info["format"] == "qcow2" and "backing-filename" not in info,
             "Expected a standalone QCOW2 image")
     read("qemu-img", "check", "-f", "qcow2", image)
+    require(shutil.disk_usage(directory).free > info["virtual-size"],
+            "Insufficient disk space for raw conversion")
     raw = directory / "sandbox.raw"
     read("qemu-img", "convert", "-f", "qcow2", "-O", "raw", image, raw)
     require(raw.stat().st_size == info["virtual-size"], "Raw size mismatch")
-    return raw, dict(revision=revision, dirty=dirty, architecture="x86",
+    return raw, dict(revision=revision, architecture="x86",
                      image=str(image), qcow2_sha256=checksum(image),
                      bytes=raw.stat().st_size, sha256=checksum(raw))
 
@@ -111,9 +138,7 @@ def line(proc, seconds):
 
 def relay():
     writer = shlex.quote((HERE / "write-rescue.sh").read_text())
-    command = shlex.join(["bash", "-c", (HERE / "relay.sh").read_text(), "--", writer])
-    return sp.Popen(["./agent-ssh", "control", command], stdin=sp.PIPE,
-                    stdout=sp.PIPE)
+    return sp.Popen(["bash", HERE / "relay.sh", writer], stdin=sp.PIPE, stdout=sp.PIPE)
 
 
 def close_relay(proc):
@@ -141,10 +166,10 @@ def publish(call, raw, meta, job, record):
     ctrl = describe(call, "server", "control-01")
     require(ctrl["name"] == "control-01" and ctrl["status"] == "running"
             and not ctrl["private_net"], "Expected an isolated, running controller")
-    require(ctrl["public_net"]["ipv4"]["ip"] ==
-            read("tofu", "-chdir=infra/control", "output", "-raw", "control_ipv4"),
-            "Controller does not match local state")
     cid = ctrl["id"]
+    local_id = read("curl", "--noproxy", "*", "-fsS", "--max-time", "5",
+                    "http://169.254.169.254/hetzner/v1/metadata/instance-id")
+    require(str(cid) == local_id, "Controller does not match local instance ID")
     with ExitStack() as stack:
         def create(kind, *args):
             call(kind, "create", "--name", job, "--label", label, *args)
@@ -194,27 +219,39 @@ def publish(call, raw, meta, job, record):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--apply", action="store_true", help="create billable cloud resources")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--apply", action="store_true", help="create billable cloud resources")
+    mode.add_argument("--check", action="store_true", help="show local capacity and token readiness")
     args = parser.parse_args()
+    check_controller()
     os.umask(0o077)
-    with tempfile.TemporaryDirectory() as tmp:
-        raw, meta = prepare(Path(tmp))
+    revision = os.environ.get("IMAGE_REVISION", "")
+    if args.check:
+        if TOKEN.exists():
+            check_token(TOKEN)
+        print(json.dumps(dict(**capacity(), revision=revision, credential=TOKEN.exists()), indent=2))
+        return
+    if args.apply:
+        require(TOKEN.exists(), "Provision image-publisher-token via agenix-rekey first")
+        check_token(TOKEN)
+        require(sys.stdin.isatty(), "Publication requires an interactive terminal")
+    INVENTORY.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with (INVENTORY / ".lock").open("a") as lock, tempfile.TemporaryDirectory(dir=INVENTORY) as tmp:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        raw, meta = prepare(Path(tmp), revision)
         print(json.dumps(meta, indent=2))
         if not args.apply:
             print("Preview only. No provider calls.")
             return
-        require(not meta["dirty"] and not read("git", "status", "--porcelain")
-                and read("git", "rev-parse", "HEAD") == meta["revision"], "Use a clean checkout")
         job = "img-" + secrets.token_hex(8)
         print(f"{job}: attach temporary network to control-01, create and delete a CX23 "
               "in fsn1, retain a billable candidate snapshot.")
-        require(sys.stdin.isatty() and input("Type publish to continue: ") == "publish", "Cancelled")
-        inventory = Path.home() / ".local/state/agent-infra/images"
-        inventory.mkdir(mode=0o700, parents=True, exist_ok=True)
-        path = inventory / (job + ".json")
+        require(input("Type publish to continue: ") == "publish", "Cancelled")
+        path = INVENTORY / (job + ".json")
         record = dict(meta, job=job, status="incomplete")
         path.write_text(json.dumps(record, indent=2))
-        token = read("age", "-d", "-i", "secrets/yubikey-identity.pub", "private/hetzner-control.age")
+        check_token(TOKEN)
+        token = TOKEN.read_text().strip()
         require(token and not re.search(r"\s", token), "Invalid API token")
         try:
             publish(cloud_cli(token, Path(tmp) / "cli.toml"), raw, meta, job, record)
@@ -224,4 +261,7 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except (OSError, RuntimeError, sp.SubprocessError) as error:
+        sys.exit(str(error))

@@ -39,6 +39,27 @@
         inherit pkgs;
         hosts = builtins.removeAttrs self.nixosConfigurations [ "control-01" ];
       };
+      publisher = pkgs.writeShellApplication {
+        name = "sandbox-image";
+        runtimeInputs = with pkgs; [
+          bash
+          coreutils
+          curl
+          gawk
+          hcloud
+          hostname
+          iproute2
+          nix
+          openssh
+          python3
+          qemu-utils
+        ];
+        runtimeEnv = {
+          IMAGE_TOOLS = "${./infra/image}";
+          IMAGE_REVISION = self.rev or "";
+        };
+        text = builtins.readFile ./scripts/sandbox-image;
+      };
       master = {
         identity = "${./secrets/yubikey-identity.pub}";
         pubkey = nixpkgs.lib.trim (builtins.readFile ./secrets/yubikey-recipient.pub);
@@ -85,21 +106,11 @@
     {
       packages.${system} = {
         sandbox = cli;
+        sandbox-image = import ./packages/sandbox-disk.nix {
+          inherit pkgs;
+          config = imageHost.config;
+        };
         sandbox-identity = import ./packages/sandbox-identity.nix { inherit pkgs; };
-        sandbox-image =
-          let
-            config = imageHost.config;
-          in
-          assert !config.services.openssh.enable && !config.services.tailscale.enable;
-          assert config.age.secrets == { };
-          import "${nixpkgs}/nixos/lib/make-disk-image.nix" {
-            inherit config pkgs;
-            inherit (nixpkgs) lib;
-            baseName = "sandbox-base";
-            partitionTableType = "hybrid";
-            format = "qcow2";
-            memSize = 2048;
-          };
       };
       nixosModules.sandbox = sandbox;
       nixosConfigurations.control-01 = nixpkgs.lib.nixosSystem {
@@ -111,7 +122,12 @@
           projectSecrets
           ./modules/control-management.nix
           ./hosts/control-01
-          { environment.systemPackages = [ cli ]; }
+          {
+            environment.systemPackages = [
+              cli
+              publisher
+            ];
+          }
         ];
       };
       nixosConfigurations.sandbox-01 = nixpkgs.lib.nixosSystem {
@@ -155,8 +171,6 @@
             pkgs.hcloud
             pkgs.nixfmt
             pkgs.opentofu
-            pkgs.python3
-            pkgs.qemu-utils
           ];
         };
 
@@ -171,8 +185,9 @@
               ];
             }
             ''
+              ${publisher}/bin/sandbox-image --help
               python3 -B ${./infra/image}/test_publish.py
-              shellcheck ${./scripts/sandbox-image} ${./infra/image}/*.sh
+              shellcheck ${./scripts/control-token} ${./scripts/sandbox-image} ${./infra/image}/*.sh
               bash ${./infra/image}/test-writer.sh ${./infra/image}/write-rescue.sh
               touch "$out"
             '';
@@ -422,7 +437,7 @@
           '';
 
         format = pkgs.runCommand "check-nix-format" { } ''
-          ${pkgs.nixfmt}/bin/nixfmt --check ${./packages/sandbox.nix} ${./packages/sandbox-identity.nix} ${./flake.nix} ${./modules/sandbox.nix} ${./modules/sandbox-image.nix} ${./modules/sandbox-platform.nix} ${./modules/ssh.nix} ${./modules/ssh-policy.nix} ${./modules/agent-network.nix} ${./modules/control-management.nix} ${./hosts/sandbox-01/default.nix} ${./modules/disk.nix} ${./modules/hetzner.nix} ${./hosts/control-01/default.nix}
+          ${pkgs.nixfmt}/bin/nixfmt --check ${./packages/sandbox.nix} ${./packages/sandbox-identity.nix} ${./packages/sandbox-disk.nix} ${./flake.nix} ${./modules/sandbox.nix} ${./modules/sandbox-image.nix} ${./modules/sandbox-platform.nix} ${./modules/ssh.nix} ${./modules/ssh-policy.nix} ${./modules/agent-network.nix} ${./modules/control-management.nix} ${./hosts/sandbox-01/default.nix} ${./modules/disk.nix} ${./modules/hetzner.nix} ${./hosts/control-01/default.nix}
           touch "$out"
         '';
       };

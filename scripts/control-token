@@ -6,8 +6,8 @@ umask 077
 cd "$(dirname "$0")/.."
 unset HCLOUD_TOKEN TF_LOG TF_LOG_PATH TF_LOG_PROVIDER TF_LOG_CORE
 case ${1:-} in
-  store|verify|isos|plan|apply) ;;
-  *) echo "Usage: $0 store|verify|isos|plan|apply" >&2; exit 2 ;;
+  store|store-publisher|verify|isos|plan|apply) ;;
+  *) echo "Usage: $0 store|store-publisher|verify|isos|plan|apply" >&2; exit 2 ;;
 esac
 [[ $# == 1 ]] || { echo "Never pass the token as an argument." >&2; exit 2; }
 if [[ ${CONTROL_TOKEN_SHELL:-} != 1 ]]; then
@@ -24,10 +24,15 @@ valid() {
     return 1
   }
 }
-if [[ $1 == store ]]; then
+if [[ $1 == store || $1 == store-publisher ]]; then
+  prompt="Hetzner agent-infra API token"
+  if [[ $1 == store-publisher ]]; then
+    file=secrets/image-publisher-token.age
+    prompt="Dedicated control-01 image publisher token"
+  fi
   mkdir -p private
   [[ ! -e $file ]] || { echo "Token already stored. Refusing to overwrite." >&2; exit 1; }
-  IFS= read -r -s -p "Hetzner agent-infra API token: " token </dev/tty
+  IFS= read -r -s -p "$prompt: " token </dev/tty
   echo >&2
   valid "$token"
   tmp=$(mktemp private/.token.XXXXXXXX)
@@ -36,7 +41,7 @@ if [[ $1 == store ]]; then
   unset token
   grep -aq '^-> mlkem768p256tagv2 ' "$tmp"
   ln -T "$tmp" "$file"
-  echo "Encrypted token stored locally."
+  echo "Encrypted token stored in $file."
   exit 0
 fi
 token=$(age -d -i secrets/yubikey-identity.pub "$file")

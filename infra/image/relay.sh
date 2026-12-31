@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# Runs as admin on control-01 over the pinned management SSH connection.
+# Local transfer helper on control-01. The temporary key stays in /run.
 set -euo pipefail
 writer=$1
 umask 077
 [[ $(hostname) == control-01 ]]
-tmp=$(mktemp -d /run/user/"$(id -u)"/image.XXXXXXXX)
+tmp=$(mktemp -d /run/image.XXXXXXXX)
 trap 'rm -rf "$tmp"' EXIT
 ssh-keygen -q -t ed25519 -C image-import -N '' -f "$tmp/key"
 cat "$tmp/key.pub"

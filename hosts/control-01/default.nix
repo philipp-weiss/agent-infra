@@ -15,6 +15,14 @@ in
     (import ../../modules/ssh-policy.nix [ "admin" ])
   ];
   age.rekey.hostPubkey = lib.trim (builtins.readFile ./host-age.pub);
+  # Bootstrap without a publishing credential. Only the controller receives it.
+  age.secrets.image-publisher-token =
+    lib.mkIf (builtins.pathExists ../../secrets/image-publisher-token.age)
+      {
+        rekeyFile = ../../secrets/image-publisher-token.age;
+        owner = "root";
+        mode = "0400";
+      };
   controlManagement = {
     enable = true;
     workstationPublicKey = lib.trim (builtins.readFile ./workstation-wireguard.pub);

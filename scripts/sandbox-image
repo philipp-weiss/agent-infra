@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
+# Packaged by the control-01 NixOS configuration with a pinned source revision.
 set -euo pipefail
-cd "$(dirname "$0")/.."
-unset HCLOUD_TOKEN
-exec nix develop -c python3 -B infra/image/publish.py "$@"
+unset HCLOUD_TOKEN SSH_AUTH_SOCK
+exec python3 -I -B "${IMAGE_TOOLS:?Run the installed sandbox-image command on control-01}/publish.py" "$@"

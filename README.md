@@ -115,7 +115,8 @@ off the tailnet it coordinates and cloud API credentials out of sandboxes.
 
 ## Sandbox base image
 
-Build locally on x86_64 Linux with a KVM-capable Nix builder.
+Build on x86_64 Linux without KVM, loop devices or privileged mounts.
+The root filesystem starts at 8 GiB and grows on first boot.
 
 ```bash
 nix build .#sandbox-image
@@ -124,7 +125,7 @@ ls -lh result/sandbox-base.qcow2
 
 The image includes Herdr, Pi and the subagent extension. It uses a hybrid
 BIOS/UEFI disk with a growable ext4 root. The flake pins the build inputs.
-Boot partition contents can vary between builds.
+To compare another build with the same store output, run `nix build .#sandbox-image --rebuild --no-link`.
 
 This is an offline template. SSH and Tailscale are disabled and the image
 declares no age secrets. On boot, `sandbox-identity.service` generates missing
@@ -133,9 +134,11 @@ if either key is unreadable or has the wrong type. A deployed clone still
 needs its own hostname, enrollment and access configuration.
 Keep the original image unbooted. Use a disposable overlay for local tests.
 
-Run `./scripts/sandbox-image` for the offline image publication preview.
-See the [publication runbook](docs/sandbox-provisioning.md) for the separate
-billable candidate import, trust assumptions and cleanup.
+Only `control-01` installs the publisher. From its admin shell run
+`sudo sandbox-image --check` to see capacity and credential status.
+Then `sudo sandbox-image` builds and verifies the deployed revision without
+calling Hetzner. See the [publication runbook](docs/sandbox-provisioning.md)
+for credentials, the billable import and cleanup.
 
 ## Sandbox host
 
