@@ -16,11 +16,23 @@ in
   users.users.admin = {
     isNormalUser = true;
     homeMode = "0700";
+    extraGroups = [ "wheel" ];
     openssh.authorizedKeys.keys = [
       (lib.trim (builtins.readFile ./admin.pub))
       (lib.trim (builtins.readFile ./admin-pq.pub))
     ];
   };
+  security.sudo.extraRules = [
+    {
+      users = [ "admin" ];
+      commands = [
+        {
+          command = "ALL";
+          options = [ "NOPASSWD" ];
+        }
+      ];
+    }
+  ];
   networking.hostName = "control-01";
   networking.firewall.allowedTCPPorts = [
     80

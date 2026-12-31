@@ -252,6 +252,14 @@
               "dev"
             ];
           assert !(policyFails control);
+          assert control.services.openssh.settings.PermitRootLogin == "no";
+          assert control.users.users.admin.extraGroups == [ "wheel" ];
+          assert control.security.sudo.enable && control.security.sudo.wheelNeedsPassword;
+          assert builtins.any (
+            rule:
+            rule.users == [ "admin" ]
+            && builtins.any (cmd: cmd.command == "ALL" && builtins.elem "NOPASSWD" cmd.options) rule.commands
+          ) control.security.sudo.extraRules;
           assert control.services.openssh.enable && !control.services.openssh.openFirewall;
           assert control.services.openssh.settings.AllowUsers == [ "admin@10.77.0.2" ];
           assert control.networking.firewall.interfaces.wg-admin.allowedTCPPorts == [ 22 ];
