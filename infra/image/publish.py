@@ -3,6 +3,7 @@ import argparse
 from contextlib import ExitStack
 import fcntl
 import hashlib
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -25,9 +26,6 @@ WORK = Path("/var/lib/image-build/work")
 REPORT = Path("/run/image-build.json")
 LOCK = Path("/run/image-controller.lock")
 APPROVAL = Path("/run/image-approval.json")
-SUBNET = "10.247.93.0/24"
-CONTROL_IP = "10.247.93.2"
-BUILDER_IP = "10.247.93.3"
 
 
 def require(condition, reason):
@@ -64,6 +62,7 @@ def capacity():
 
 def prepare(directory, revision):
     require(re.fullmatch("[0-9a-f]{40}", revision), "Deploy from a pinned, clean Git revision")
+    progress("Building pinned image")
     out = read("nix", "--extra-experimental-features", "nix-command flakes",
                "build", "--max-jobs", "1", "--cores", "1", "--no-write-lock-file",
                "--out-link", directory / "image",
@@ -76,8 +75,10 @@ def prepare(directory, revision):
     require(shutil.disk_usage(directory).free > info["virtual-size"],
             "Insufficient disk space for raw conversion")
     raw = directory / "sandbox.raw"
+    progress("Converting QCOW2 to raw")
     read("qemu-img", "convert", "-f", "qcow2", "-O", "raw", image, raw)
     require(raw.stat().st_size == info["virtual-size"], "Raw size mismatch")
+    progress("Computing QCOW2 and raw digests")
     return raw, dict(revision=revision, architecture="x86",
                      image=str(image), qcow2_sha256=checksum(image),
                      bytes=raw.stat().st_size, sha256=checksum(raw))
@@ -110,27 +111,53 @@ def owned(call, kind, ref, job):
 
 def delete_owned(call, kind, ref, job):
     owned(call, kind, ref, job)
+    progress(f"Deleting temporary {kind} {ref}")
     call(kind, "delete", ref)
+    progress(f"Deleted temporary {kind} {ref}")
 
 
-def check_link(call, ctrl, builder, network, firewall, job):
-    net = owned(call, "network", network, job)
-    require(set(net["servers"]) == {ctrl, builder} and not net["routes"]
-            and net["ip_range"] == SUBNET, "Unexpected network membership or routes")
-    require(not owned(call, "firewall", firewall, job)["rules"], "Unexpected firewall rules")
-    vm = owned(call, "server", builder, job)
-    rules = vm["public_net"]["firewalls"]
-    require(len(rules) == 1 and rules[0]["id"] == firewall and rules[0]["status"] == "applied",
-            "Missing builder firewall")
-    require(not vm["volumes"] and vm["status"] == "running",
-            "Expected only a Rescue builder with no volumes")
+def progress(message):
+    print(message, file=sys.stderr, flush=True)
+
+
+def audit(call, job, record):
+    record["cleanup"] = "unverified"
+    remaining = {}
+    for kind in ("server", "firewall", "ssh-key", "network"):
+        items = call(kind, "list", "--selector", "import-job=" + job, output=True)
+        require(isinstance(items, list), f"Invalid {kind} inventory")
+        if items:
+            remaining[kind] = [item["id"] for item in items]
+        progress(f"{job} remaining {kind}: {remaining.get(kind, [])}")
+    record["remaining"] = remaining
+    record["cleanup"] = "incomplete" if remaining else "verified"
+    require(not remaining, f"Temporary resources remain for {job}: {remaining}")
+    progress(f"{job} cleanup verified by label")
+
+
+def ipv4(server):
+    address = ipaddress.IPv4Address(server["public_net"]["ipv4"]["ip"])
+    require(address.is_global and not address.is_multicast, "Expected public IPv4")
+    return str(address)
+
+
+def check_link(call, ctrl, builder, firewall, job, source, status):
     admin = describe(call, "server", ctrl)
-    require(admin["name"] == "control-01", "Controller mismatch")
-    for host, ip in [(admin, CONTROL_IP), (vm, BUILDER_IP)]:
-        links = host["private_net"]
-        require(len(links) == 1 and links[0]["network"] == network and links[0]["ip"] == ip
-                and not links[0]["alias_ips"], "Unexpected private NIC")
-    return admin["private_net"][0]["mac_address"]
+    require(admin["name"] == "control-01" and ipv4(admin) == source,
+            "Controller address changed")
+    rules = owned(call, "firewall", firewall, job)["rules"]
+    require(len(rules) == 1 and rules[0].get("direction") == "in"
+            and rules[0].get("protocol") == "tcp" and rules[0].get("port") == "22"
+            and rules[0].get("source_ips") == [source + "/32"], "Unexpected firewall rules")
+    vm = owned(call, "server", builder, job)
+    attached = vm["public_net"]["firewalls"]
+    require(len(attached) == 1 and attached[0]["id"] == firewall and attached[0]["status"] == "applied",
+            "Missing builder firewall")
+    require(not vm["volumes"] and not vm["private_net"] and vm["status"] == status,
+            "Unexpected builder configuration")
+    destination = ipv4(vm)
+    require(destination != source, "Refusing controller address")
+    return destination
 
 
 def line(proc, seconds):
@@ -152,13 +179,23 @@ def close_relay(proc):
     proc.wait(timeout=15)
 
 
-def transfer(proc, raw, meta, builder, job, mac, verify):
-    proc.stdin.write(f"{builder} {job} {meta['bytes']} {meta['sha256']} {mac}\n".encode())
+def transfer(proc, raw, meta, builder, job, source, destination, verify):
+    progress(f"Waiting for Rescue SSH on builder {builder} from controller IPv4 only")
+    proc.stdin.write(f"{builder} {job} {meta['bytes']} {meta['sha256']} {source} {destination}\n".encode())
     proc.stdin.flush()
-    require(line(proc, 660) == "ready", "Private Rescue SSH unavailable")
-    require(verify() == mac, "Private network changed")
+    require(line(proc, 660) == "ready", "Rescue SSH unavailable")
+    require(verify() == destination, "Builder address changed")
+    proc.stdin.write(f"send {job}\n".encode())
+    proc.stdin.flush()
+    progress("Rescue host key pinned for this transfer. Sending disk image")
+    sent = 0
     with raw.open("rb") as f:
-        shutil.copyfileobj(f, proc.stdin, 1024 * 1024)
+        while chunk := f.read(1024 * 1024):
+            proc.stdin.write(chunk)
+            sent += len(chunk)
+            if sent % (512 * 1024 * 1024) == 0:
+                progress(f"Sent {sent} of {meta['bytes']} bytes")
+    progress(f"Sent {sent} bytes. Waiting for disk readback")
     proc.stdin.close()
     require(line(proc, 1800) == f"verified {builder} {meta['sha256']}",
             "Rescue disk readback did not match")
@@ -174,7 +211,10 @@ def publish(call, raw, meta, job, record):
     local_id = read("curl", "--noproxy", "*", "-fsS", "--max-time", "5",
                     "http://169.254.169.254/hetzner/v1/metadata/instance-id")
     require(str(cid) == local_id, "Controller does not match local instance ID")
+    source = ipv4(ctrl)
     with ExitStack() as stack:
+        stack.callback(audit, call, job, record)
+
         def create(kind, *args):
             call(kind, "create", "--name", job, "--label", label, *args)
             ref = owned(call, kind, job, job)["id"]
@@ -190,24 +230,21 @@ def publish(call, raw, meta, job, record):
                 "Invalid ephemeral public key")
         ssh = create("ssh-key", "--public-key", key)
         fw = create("firewall")
-        net = create("network", "--ip-range", SUBNET)
-        call("network", "add-subnet", "--type", "cloud", "--network-zone", "eu-central",
-             "--ip-range", SUBNET, net)
-        call("server", "attach-to-network", "--network", net, "--ip", CONTROL_IP, cid)
-        stack.callback(call, "server", "detach-from-network", "--network", net, cid)
+        call("firewall", "add-rule", "--direction", "in", "--protocol", "tcp",
+             "--port", "22", "--source-ips", source + "/32", fw)
         vm = create("server", "--type", "cx23", "--location", "fsn1", "--image", "debian-13",
                     "--ssh-key", ssh, "--firewall", fw, "--start-after-create=false")
-        require(owned(call, "server", vm, job)["status"] == "off",
-                "Builder must start powered off")
-        call("server", "attach-to-network", "--network", net, "--ip", BUILDER_IP, vm)
+        destination = check_link(call, cid, vm, fw, job, source, "off")
         call("server", "enable-rescue", "--ssh-key", ssh, vm)
         require(owned(call, "server", vm, job)["rescue_enabled"], "Rescue not armed")
         call("server", "poweron", vm)
 
         def verify():
-            return check_link(call, cid, vm, net, fw, job)
+            return check_link(call, cid, vm, fw, job, source, "running")
 
-        transfer(proc, raw, meta, vm, job, verify(), verify)
+        require(verify() == destination, "Builder address changed")
+        transfer(proc, raw, meta, vm, job, source, destination, verify)
+        progress("Disk readback verified. Powering off for snapshot")
         owned(call, "server", vm, job)
         call("server", "poweroff", vm)
         require(owned(call, "server", vm, job)["status"] == "off", "Builder is still running")
@@ -252,12 +289,13 @@ def publish_worker(revision, credentials):
 
 def approve(meta):
     job = "img-" + secrets.token_hex(8)
-    print(f"{job}: attach temporary network to control-01, create and delete a CX23 "
+    print(f"{job}: allow SSH only from control-01 public IPv4, create and delete a CX23 "
           "in fsn1, retain a billable candidate snapshot.")
     require(input("Type publish to continue: ") == "publish", "Cancelled")
     with APPROVAL.open("x") as f:
         json.dump(dict(job=job, meta=meta), f)
     try:
+        progress("Publishing. Follow with sudo journalctl -fu image-publish.service")
         sp.run(["systemctl", "start", "image-publish.service"], check=True)
     finally:
         APPROVAL.unlink(missing_ok=True)
@@ -268,12 +306,31 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--apply", action="store_true", help="create billable cloud resources")
+    mode.add_argument("--audit", metavar="JOB", help="list temporary resources for a job")
+    mode.add_argument("--audit-worker", help=argparse.SUPPRESS)
     mode.add_argument("--check", action="store_true", help="show local capacity and token readiness")
     for internal in ("--preview", "--image-build", "--image-publish"):
         mode.add_argument(internal, action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     os.umask(0o077)
     revision = os.environ.get("IMAGE_REVISION", "")
+    if args.audit is not None or args.audit_worker is not None:
+        job = args.audit if args.audit is not None else args.audit_worker
+        require(re.fullmatch(r"img-[0-9a-f]{16}", job), "Invalid import job")
+        unit = f"image-audit@{job}.service"
+        if args.audit is not None:
+            check_controller()
+            check_token(TOKEN)
+            try:
+                sp.run(["systemctl", "start", unit], check=True)
+            finally:
+                sp.run(["journalctl", "--no-pager", "-n", "12", "-u", unit], check=True)
+            return
+        require(socket.gethostname() == "control-01" and os.geteuid() != 0, "Controller service only")
+        token = (Path(os.environ["CREDENTIALS_DIRECTORY"]) / "token").read_text().strip()
+        require(token and not re.search(r"\s", token), "Invalid API token")
+        with tempfile.TemporaryDirectory() as tmp:
+            return audit(cloud_cli(token, Path(tmp) / "cli.toml"), job, {})
     if args.image_build or args.image_publish:
         require(socket.gethostname() == "control-01" and os.geteuid() != 0,
                 "Expected controller service account")
@@ -297,6 +354,7 @@ def main():
             require(state in ("inactive", "failed"), f"{unit} is busy")
         if WORK.exists():
             shutil.rmtree(WORK)
+        progress("Building and verifying image. Follow image-build.service for details")
         sp.run(["systemctl", "start", "image-build.service"], check=True)
         try:
             meta = json.loads(REPORT.read_text())

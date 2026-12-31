@@ -92,6 +92,21 @@ in
     isSystemUser = true;
     group = "image-artifact";
   };
+  users.users.image-audit = {
+    isSystemUser = true;
+    group = "image-audit";
+  };
+  users.groups.image-audit = { };
+  systemd.services."image-audit@".serviceConfig =
+    removeAttrs (imageService "image-audit") [
+      "StateDirectory"
+      "StateDirectoryMode"
+    ]
+    // {
+      Group = "image-audit";
+      ExecStart = "${imagePublisher}/bin/sandbox-image --audit-worker %i";
+      LoadCredential = [ "token:/run/agenix/image-publisher-token" ];
+    };
   systemd.services.image-build.serviceConfig = imageService "image-build" // {
     StandardOutput = "truncate:/run/image-build.json";
     StandardError = "journal";

@@ -15,12 +15,12 @@ META = dict(bytes=4, sha256=p.hashlib.sha256(b"test").hexdigest(), revision="a" 
 class Publication(unittest.TestCase):
     def setUp(self):
         self.events = []
-        self.ids = {"ssh-key": 2, "firewall": 3, "network": 4, "server": 5}
+        self.ids = {"ssh-key": 2, "firewall": 3, "server": 5}
         self.ctrl = dict(id=1, name="control-01",
-                         status="running", private_net=[])
+                         status="running", private_net=[], public_net={"ipv4": {"ip": "1.1.1.1"}})
         self.builder = dict(status="off", volumes=[], rescue_enabled=False,
-                            public_net={"firewalls": [{"id": 3, "status": "applied"}]})
-        self.network = dict(servers=[1, 5], routes=[], ip_range=p.SUBNET)
+                            private_net=[], public_net={"ipv4": {"ip": "8.8.8.8"}, "firewalls": [{"id": 3, "status": "applied"}]})
+        self.leftovers = {}
         self.rules = []
         self.record = {}
 
@@ -30,13 +30,14 @@ class Publication(unittest.TestCase):
             if kind == "server" and args[0] in ("control-01", 1):
                 return self.ctrl
             obj = dict(id=self.ids[kind], name=JOB, labels={"import-job": JOB})
-            obj.update({"server": self.builder, "network": self.network,
+            obj.update({"server": self.builder,
                         "firewall": {"rules": self.rules}}.get(kind, {}))
             return obj
-        if cmd == "attach-to-network":
-            target = self.ctrl if args[-1] == 1 else self.builder
-            target["private_net"] = [dict(ip=args[-2], network=4, alias_ips=[],
-                                          mac_address="02:00:00:00:00:01")]
+        if cmd == "add-rule":
+            self.rules.append(dict(direction=args[1], protocol=args[3], port=args[5], source_ips=[args[7]]))
+        if cmd == "list" and kind != "image":
+            self.assertEqual(args, ("--selector", "import-job=" + JOB))
+            return self.leftovers.get(kind, [])
         if cmd == "enable-rescue":
             self.builder["rescue_enabled"] = True
         if cmd in ("poweron", "poweroff"):
@@ -144,9 +145,38 @@ class Publication(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "revision"):
                 p.publish_worker("b" * 40, p.WORK)
 
+    def test_relay_waits_for_recheck(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            commands = {
+                "hostname": "echo control-01",
+                "ssh-keygen": 'echo fake > "${!#}.pub"',
+                "ip": "echo '8.8.8.8 dev eth0 src 1.1.1.1 uid 1000'",
+                "ssh-keyscan": "echo fake-host-key",
+                "ssh": 'cat > "$RUNTIME_DIRECTORY/sent"',
+            }
+            for name, script in commands.items():
+                target = root / name
+                target.write_text("#!" + p.shutil.which("bash") + "\n" + script + "\n")
+                target.chmod(0o700)
+            env = dict(PATH=tmp + ":" + p.os.environ["PATH"], RUNTIME_DIRECTORY=tmp)
+            header = f"5 {JOB} 4 {META['sha256']} 1.1.1.1 8.8.8.8\n"
+            def relay(data):
+                return p.sp.run(["bash", p.HERE / "relay.sh", "unused"], env=env,
+                                input=(header + data).encode(), capture_output=True, timeout=5)
+            rejected = relay("cancel\n")
+            self.assertIn(b"ready", rejected.stdout)
+            self.assertNotEqual(rejected.returncode, 0)
+            self.assertFalse((root / "sent").exists())
+            allowed = relay(f"send {JOB}\ntest")
+            self.assertEqual(allowed.returncode, 0, allowed.stderr)
+            self.assertEqual((root / "sent").read_bytes(), b"test")
+
     def test_candidate(self):
         self.run_job()
-        self.assertEqual(self.record, dict(status="candidate", snapshot=6, builder=5))
+        self.assertEqual(self.record, dict(status="candidate", snapshot=6, builder=5, cleanup="verified", remaining={}))
+        self.assertEqual(self.rules, [dict(direction="in", protocol="tcp", port="22", source_ips=["1.1.1.1/32"])])
+        self.assertFalse(any(e[0] == "network" and e[1] != "list" for e in self.events))
         self.assertIn("--start-after-create=false", next(e for e in self.events if e[:2] == ("server", "create")))
         self.assertLess(self.events.index(("server", "poweroff", 5)),
                         next(i for i, e in enumerate(self.events) if e[1] == "create-image"))
@@ -157,17 +187,50 @@ class Publication(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "readback"):
             self.run_job("verified 5 wrong")
         self.assertFalse(any(e[1] == "create-image" for e in self.events))
-        self.assertIn(("server", "detach-from-network", "--network", 4, 1), self.events)
+        self.assertEqual(self.record["cleanup"], "verified")
 
     def test_wrong_network(self):
-        self.network["servers"].append(42)
-        with self.assertRaisesRegex(RuntimeError, "membership"):
+        self.builder["private_net"].append({"network": 42})
+        with self.assertRaisesRegex(RuntimeError, "builder configuration"):
             self.run_job()
 
     def test_public_rule(self):
         self.rules.append({"direction": "in"})
         with self.assertRaisesRegex(RuntimeError, "firewall rules"):
             self.run_job()
+        self.assertFalse(any(e[1] == "poweron" for e in self.events))
+
+    def test_wide_source(self):
+        self.rules.append(dict(direction="in", protocol="tcp", port="22", source_ips=["0.0.0.0/0"]))
+        with self.assertRaisesRegex(RuntimeError, "firewall rules"):
+            p.check_link(self.cloud, 1, 5, 3, JOB, "1.1.1.1", "off")
+
+    def test_changed_address(self):
+        with patch.object(p, "check_link", side_effect=["8.8.8.8", "8.8.8.8", "8.8.4.4"]):
+            with self.assertRaisesRegex(RuntimeError, "address changed"):
+                self.run_job()
+        self.assertFalse(any(e[1] == "create-image" for e in self.events))
+        self.assertEqual(self.record["cleanup"], "verified")
+
+    def test_leftover_server(self):
+        self.leftovers["server"] = [{"id": 5}]
+        with self.assertRaisesRegex(RuntimeError, "resources remain"):
+            self.run_job()
+        self.assertEqual(self.record["cleanup"], "incomplete")
+        self.assertEqual(self.record["remaining"], {"server": [5]})
+
+    def test_audit_legacy_network_read_only(self):
+        self.leftovers["network"] = [{"id": 4}]
+        with self.assertRaisesRegex(RuntimeError, "resources remain"):
+            p.audit(self.cloud, JOB, self.record)
+        self.assertEqual(self.record["remaining"], {"network": [4]})
+        self.assertTrue(all(e[1] == "list" for e in self.events))
+
+    def test_invalid_audit_job(self):
+        with patch.object(p.sys, "argv", ["sandbox-image", "--audit", "../bad"]), patch.object(p.sp, "run") as run:
+            with self.assertRaisesRegex(RuntimeError, "Invalid import job"):
+                p.main()
+            run.assert_not_called()
 
     def test_wrong_controller(self):
         self.ctrl["id"] = 42

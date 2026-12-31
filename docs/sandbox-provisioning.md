@@ -91,24 +91,22 @@ the approved revision, size and digest before contacting Hetzner. Inspect
 progress with `sudo journalctl -fu image-publish.service`. The service can
 continue after an SSH disconnect. Check its status before retrying.
 
-Approval authorizes billable resources and temporary controller
-network attachment. The importer uses a dedicated network
-(`10.247.93.0/24`) and requires a controller without other Hetzner private
-network attachments. Confirm the range is unused before applying.
+Approval authorizes billable resources and temporary SSH access to the
+disposable Rescue builder from the controller's public IPv4 address only.
+The controller and sandbox ingress policies stay unchanged.
 
-1. Match the controller ID from the Hetzner API to the instance ID from
-   local metadata. Generate a temporary SSH key under `/run` on the controller.
-   Only the public key goes to the API.
-2. Create a powered-off CX23 in fsn1 with a deny-inbound public firewall.
-   Attach the builder and controller to the temporary network. Arm Rescue
-   before powering on. The Debian image must never boot.
-3. Check both private addresses, network membership, routes, firewall and
-   controller NIC against provider data. The relay learns the Rescue SSH
-   key on that private link and pins it for this transfer. Initial trust
-   depends on Hetzner network isolation. There is no independent provider
-   attestation of this key. No SSH agent or private API credential is sent
-   to Rescue. If private DHCP or SSH fails, stop and inspect the failure.
-   Never fall back to public SSH.
+1. Match the controller ID from the Hetzner API to local instance metadata.
+   Generate a temporary SSH key under `/run`. Only the public key goes to the API.
+2. Create a firewall with exactly one inbound TCP 22 rule for the controller's
+   IPv4 /32. Attach it at creation to a powered-off CX23 in fsn1. Verify the
+   applied rule, public addresses and absence of private NICs and volumes.
+   Arm Rescue before powering on. The Debian image must never boot.
+3. Check the controller route and learn the builder's Ed25519 host key over
+   public IPv4. This uses trust on first use. An attacker on the initial
+   network path could impersonate Rescue. The source firewall restricts
+   inbound clients but cannot authenticate the server. Pin that key for the
+   transfer and recheck addresses and firewall before starting the writer.
+   No personal SSH agent or private API credential goes to Rescue.
 4. Rescue checks its metadata ID and name, RAM root, inactive swap, and
    exactly one unmounted disk at `/dev/sda`. It overwrites that disposable
    disk and checks the written byte range against the controller's SHA-256 digest.
@@ -117,10 +115,20 @@ network attachments. Confirm the range is unused before applying.
    `/var/lib/image-publish/`. A separate clone boot test must
    pass before using the snapshot for projects.
 
-The importer attempts to detach the controller and delete its own temporary
-builder, network, firewall and key on success or error. If interrupted or
-an API action times out, reconcile the exact `import-job` label and IDs
-before retrying. Check for remaining charged resources and controller NICs.
+The importer attempts to delete its own temporary server, firewall and
+SSH key on success or error. It then lists resources with the exact
+`import-job` label, including networks from older runs. Check the journal
+for each deletion and the inventory's separate `cleanup` result. If
+interrupted, run this on the controller with the job ID from the log.
+
+```bash
+sudo sandbox-image --audit "$job"
+```
+
+This admin-only audit lists temporary resources without changing them.
+It uses the publisher's project credential. A failed query or remaining
+resource produces a nonzero exit. Check the reported IDs before retrying.
+The label check excludes snapshots and cannot detect removed labels.
 Snapshots persist and incur storage charges. Never reuse an initialized
 disk as a template. No custom-image cloud-init behavior is assumed.
 
