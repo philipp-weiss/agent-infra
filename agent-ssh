@@ -5,12 +5,12 @@ case "${1:-}" in
   shell)
     exec ssh-agent -t 1h bash -c 'export AGENT_INFRA_SOCKET="$SSH_AUTH_SOCK"; unset SSH_AUTH_SOCK SSH_AGENT_PID; exec bash -i'
     ;;
-  control|sandbox-admin|sandbox-dev)
+  control|control-preview|sandbox-admin|sandbox-dev)
     target=$1
     shift
     ;;
   *)
-    echo 'Usage: ./agent-ssh shell | {control|sandbox-admin|sandbox-dev} [command ...]' >&2
+    echo 'Usage: ./agent-ssh shell | {control|control-preview|sandbox-admin|sandbox-dev} [command ...]' >&2
     exit 2
     ;;
 esac

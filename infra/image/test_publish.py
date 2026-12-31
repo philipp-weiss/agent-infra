@@ -102,6 +102,48 @@ class Publication(unittest.TestCase):
                 p.main()
             prepare.assert_not_called()
 
+    def test_preview_cannot_publish(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            report = root / "report"
+            report.write_text(p.json.dumps(META))
+            with patch.object(p, "check_controller"), patch.dict(p.os.environ, IMAGE_REVISION=META["revision"]), \
+                    patch.object(p.sys, "argv", ["sandbox-image", "--preview"]), \
+                    patch.object(p, "LOCK", root / "lock"), patch.object(p, "REPORT", report), \
+                    patch.object(p, "WORK", root / "work"), patch.object(p, "TOKEN") as token, \
+                    patch.object(p, "read", return_value="inactive"), patch.object(p.sp, "run") as run:
+                run.side_effect = lambda *a, **kw: p.WORK.mkdir()
+                p.main()
+                run.assert_called_once_with(["systemctl", "start", "image-build.service"], check=True)
+                self.assertFalse(token.mock_calls)
+
+    def test_cancel_before_service(self):
+        with patch("builtins.input", return_value="no"), patch.object(p.sp, "run") as run:
+            with self.assertRaisesRegex(RuntimeError, "Cancelled"):
+                p.approve(META)
+            run.assert_not_called()
+
+    def test_approval_removed_on_failure(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(p, "APPROVAL", Path(tmp) / "approval"), \
+                patch("builtins.input", return_value="publish"), patch.object(p.sp, "run") as run:
+            def fail(command, check):
+                self.assertEqual(command, ["systemctl", "start", "image-publish.service"])
+                self.assertEqual(p.json.loads(p.APPROVAL.read_text())["meta"], META)
+                raise RuntimeError("failed")
+            run.side_effect = fail
+            with self.assertRaisesRegex(RuntimeError, "failed"):
+                p.approve(META)
+            self.assertFalse(p.APPROVAL.exists())
+
+    def test_changed_artifact_rejected_before_token(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(p, "WORK", Path(tmp)):
+            (p.WORK / "approval").write_text(p.json.dumps(dict(job=JOB, meta=META)))
+            (p.WORK / "sandbox.raw").write_bytes(b"oops")
+            with self.assertRaisesRegex(RuntimeError, "Approved image changed"):
+                p.publish_worker(META["revision"], p.WORK)
+            with self.assertRaisesRegex(RuntimeError, "revision"):
+                p.publish_worker("b" * 40, p.WORK)
+
     def test_candidate(self):
         self.run_job()
         self.assertEqual(self.record, dict(status="candidate", snapshot=6, builder=5))

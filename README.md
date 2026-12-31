@@ -137,7 +137,9 @@ Keep the original image unbooted. Use a disposable overlay for local tests.
 Only `control-01` installs the publisher. From its admin shell run
 `sudo sandbox-image --check` to see capacity and credential status.
 Then `sudo sandbox-image` builds and verifies the deployed revision without
-calling Hetzner. See the [publication runbook](docs/sandbox-provisioning.md)
+calling Hetzner. For delegated previews, use `./agent-ssh control-preview`
+after enrolling separate keys. Keep the admin session private.
+See the [publication runbook](docs/sandbox-provisioning.md)
 for credentials, the billable import and cleanup.
 
 ## Sandbox host

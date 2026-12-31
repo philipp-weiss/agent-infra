@@ -2,9 +2,37 @@
   config,
   lib,
   pkgs,
+  imagePublisher,
   ...
 }:
 let
+  key = name: ./. + "/${name}.pub";
+  previewKeys = map (name: lib.trim (builtins.readFile (key name))) (
+    builtins.filter (name: builtins.pathExists (key name)) [
+      "preview"
+      "preview-pq"
+    ]
+  );
+  imageService = name: {
+    Type = "oneshot";
+    User = name;
+    Group = "image-artifact";
+    StateDirectory = name;
+    StateDirectoryMode = "0750";
+    ExecStart = "${imagePublisher}/bin/sandbox-image --${name}";
+    TimeoutStartSec = "infinity";
+    NoNewPrivileges = true;
+    PrivateTmp = true;
+    ProtectSystem = "strict";
+    ProtectHome = true;
+    CapabilityBoundingSet = "";
+    UMask = "0077";
+    # Only the publisher receives the systemd credential copy.
+    InaccessiblePaths = [
+      "-/run/agenix"
+      "-/var/lib/agenix"
+    ];
+  };
   domain = "headscale.pweiss.org";
   hs = config.services.headscale;
   headscaleUsers = [ "philipp" ];
@@ -12,7 +40,9 @@ in
 {
   imports = [
     ../../modules/hetzner.nix
-    (import ../../modules/ssh-policy.nix [ "admin" ])
+    (import ../../modules/ssh-policy.nix (
+      [ "admin" ] ++ lib.optional (previewKeys != [ ]) "image-preview"
+    ))
   ];
   age.rekey.hostPubkey = lib.trim (builtins.readFile ./host-age.pub);
   # Bootstrap without a publishing credential. Only the controller receives it.
@@ -37,7 +67,58 @@ in
       (lib.trim (builtins.readFile ./admin-pq.pub))
     ];
   };
+  users.groups.image-artifact = { };
+  users.groups.image-preview = { };
+  users.users.image-preview = {
+    isSystemUser = true;
+    group = "image-preview";
+    shell = pkgs.bashInteractive;
+    openssh.authorizedKeys.keys = previewKeys;
+  };
+  services.openssh.settings.AllowUsers = lib.mkAfter [ "image-preview@10.77.0.2" ];
+  services.openssh.extraConfig = ''
+    Match User image-preview
+      ForceCommand /run/wrappers/bin/sudo -n ${imagePublisher}/bin/sandbox-image --preview
+      PermitTTY no
+      PermitUserRC no
+      DisableForwarding yes
+    Match all
+  '';
+  users.users.image-build = {
+    isSystemUser = true;
+    group = "image-artifact";
+  };
+  users.users.image-publish = {
+    isSystemUser = true;
+    group = "image-artifact";
+  };
+  systemd.services.image-build.serviceConfig = imageService "image-build" // {
+    StandardOutput = "truncate:/run/image-build.json";
+    StandardError = "journal";
+    Environment = "HOME=/var/lib/image-build";
+  };
+  systemd.services.image-publish.serviceConfig = imageService "image-publish" // {
+    StateDirectoryMode = "0700";
+    RuntimeDirectory = "image-publish";
+    RuntimeDirectoryMode = "0700";
+    LoadCredential = [
+      "token:/run/agenix/image-publisher-token"
+      "approval:/run/image-approval.json"
+    ];
+  };
   security.sudo.extraRules = [
+    {
+      users = [ "image-preview" ];
+      commands = [
+        {
+          command = "${imagePublisher}/bin/sandbox-image --preview";
+          options = [
+            "NOPASSWD"
+            "NOSETENV"
+          ];
+        }
+      ];
+    }
     {
       users = [ "admin" ];
       commands = [

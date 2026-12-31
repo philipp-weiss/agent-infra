@@ -27,6 +27,30 @@ converts it to a temporary sparse raw file and prints both digests. Allow for
 Nix downloads and build scratch space on the same filesystem as the output.
 The preview can fetch from GitHub and Nix caches. It needs no Hetzner token.
 
+### Delegate previews only
+
+Use `./agent-ssh control-preview` from WSL for delegated work. This login
+uses two dedicated keys. To rotate them, provision a distinct FIDO
+Ed25519 key at `~/.ssh/id_control_preview` and a passphrase-protected hybrid
+key at `~/.ssh/id_control_preview_mldsa44`. Review the two public keys,
+remove comments and add them under `hosts/control-01/` as `preview.pub`
+and `preview-pq.pub` respectively. Deploy both together. The same two-signature
+policy applies, including FIDO PIN and touch. Keep admin keys and authenticated
+admin sessions out of the automation environment.
+
+Only the management WireGuard workstation can connect. SSH forces the
+fixed preview command even when a client supplies another command. The
+account has no interactive shell over SSH, forwarding or general sudo.
+Its only sudo rule runs the preview coordinator. Repeated previews can
+consume compute, network and disk. The build service runs as `image-build`
+without cloud credentials. To inspect its logs as admin, use
+`sudo journalctl -u image-build.service -b`.
+
+Before provisioning any token, verify that `./agent-ssh control-preview id`
+returns preview metadata instead of executing `id`. Also verify the separate
+admin login still works. Anyone with admin sudo can read the project token
+and bypass these controls.
+
 ### Provision the publisher credential once
 
 Use a separate read/write token for the dedicated agent project. Keep the
@@ -61,7 +85,13 @@ imports. Check the printed revision and digests before confirming.
 sudo sandbox-image --apply
 ```
 
-Typing `publish` authorizes billable resources and temporary controller
+Typing `publish` starts the separate `image-publish` service. Systemd
+provides the token and approval as service credentials. The worker checks
+the approved revision, size and digest before contacting Hetzner. Inspect
+progress with `sudo journalctl -fu image-publish.service`. The service can
+continue after an SSH disconnect. Check its status before retrying.
+
+Approval authorizes billable resources and temporary controller
 network attachment. The importer uses a dedicated network
 (`10.247.93.0/24`) and requires a controller without other Hetzner private
 network attachments. Confirm the range is unused before applying.
@@ -84,7 +114,7 @@ network attachments. Confirm the range is unused before applying.
    disk and checks the written byte range against the controller's SHA-256 digest.
 5. Power off, snapshot, and verify the source server and architecture.
    The importer records a candidate under
-   `/var/lib/agent-infra/images/`. A separate clone boot test must
+   `/var/lib/image-publish/`. A separate clone boot test must
    pass before using the snapshot for projects.
 
 The importer attempts to detach the controller and delete its own temporary

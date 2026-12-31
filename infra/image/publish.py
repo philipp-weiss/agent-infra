@@ -20,7 +20,11 @@ import tempfile
 
 HERE = Path(__file__).resolve().parent
 TOKEN = Path("/run/agenix/image-publisher-token")
-INVENTORY = Path("/var/lib/agent-infra/images")
+INVENTORY = Path("/var/lib/image-publish")
+WORK = Path("/var/lib/image-build/work")
+REPORT = Path("/run/image-build.json")
+LOCK = Path("/run/image-controller.lock")
+APPROVAL = Path("/run/image-approval.json")
 SUBNET = "10.247.93.0/24"
 CONTROL_IP = "10.247.93.2"
 BUILDER_IP = "10.247.93.3"
@@ -217,15 +221,66 @@ def publish(call, raw, meta, job, record):
         print("Candidate snapshot", record["snapshot"])
 
 
+def build_worker(revision):
+    WORK.mkdir(mode=0o750)
+    WORK.chmod(0o750)
+    raw, meta = prepare(WORK, revision)
+    raw.chmod(0o640)
+    print(json.dumps(meta))
+
+
+def publish_worker(revision, credentials):
+    approval = json.loads((credentials / "approval").read_text())
+    job, meta = approval["job"], approval["meta"]
+    require(re.fullmatch(r"img-[0-9a-f]{16}", job) and meta["revision"] == revision,
+            "Approval does not match deployed revision")
+    raw = WORK / "sandbox.raw"
+    require(raw.stat().st_size == meta["bytes"] and checksum(raw) == meta["sha256"],
+            "Approved image changed")
+    path = INVENTORY / (job + ".json")
+    record = dict(meta, job=job, status="incomplete")
+    with path.open("x") as f:
+        json.dump(record, f, indent=2)
+    token = (credentials / "token").read_text().strip()
+    require(token and not re.search(r"\s", token), "Invalid API token")
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            publish(cloud_cli(token, Path(tmp) / "cli.toml"), raw, meta, job, record)
+    finally:
+        path.write_text(json.dumps(record, indent=2))
+
+
+def approve(meta):
+    job = "img-" + secrets.token_hex(8)
+    print(f"{job}: attach temporary network to control-01, create and delete a CX23 "
+          "in fsn1, retain a billable candidate snapshot.")
+    require(input("Type publish to continue: ") == "publish", "Cancelled")
+    with APPROVAL.open("x") as f:
+        json.dump(dict(job=job, meta=meta), f)
+    try:
+        sp.run(["systemctl", "start", "image-publish.service"], check=True)
+    finally:
+        APPROVAL.unlink(missing_ok=True)
+        print(f"Check {INVENTORY}/{job}.json and remaining resources tagged import-job={job}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--apply", action="store_true", help="create billable cloud resources")
     mode.add_argument("--check", action="store_true", help="show local capacity and token readiness")
+    for internal in ("--preview", "--image-build", "--image-publish"):
+        mode.add_argument(internal, action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
-    check_controller()
     os.umask(0o077)
     revision = os.environ.get("IMAGE_REVISION", "")
+    if args.image_build or args.image_publish:
+        require(socket.gethostname() == "control-01" and os.geteuid() != 0,
+                "Expected controller service account")
+        if args.image_build:
+            return build_worker(revision)
+        return publish_worker(revision, Path(os.environ["CREDENTIALS_DIRECTORY"]))
+    check_controller()
     if args.check:
         if TOKEN.exists():
             check_token(TOKEN)
@@ -235,29 +290,25 @@ def main():
         require(TOKEN.exists(), "Provision image-publisher-token via agenix-rekey first")
         check_token(TOKEN)
         require(sys.stdin.isatty(), "Publication requires an interactive terminal")
-    INVENTORY.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with (INVENTORY / ".lock").open("a") as lock, tempfile.TemporaryDirectory(dir=INVENTORY) as tmp:
+    with LOCK.open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        raw, meta = prepare(Path(tmp), revision)
-        print(json.dumps(meta, indent=2))
-        if not args.apply:
-            print("Preview only. No provider calls.")
-            return
-        job = "img-" + secrets.token_hex(8)
-        print(f"{job}: attach temporary network to control-01, create and delete a CX23 "
-              "in fsn1, retain a billable candidate snapshot.")
-        require(input("Type publish to continue: ") == "publish", "Cancelled")
-        path = INVENTORY / (job + ".json")
-        record = dict(meta, job=job, status="incomplete")
-        path.write_text(json.dumps(record, indent=2))
-        check_token(TOKEN)
-        token = TOKEN.read_text().strip()
-        require(token and not re.search(r"\s", token), "Invalid API token")
+        for unit in ("image-build", "image-publish"):
+            state = read("systemctl", "show", "-p", "ActiveState", "--value", unit)
+            require(state in ("inactive", "failed"), f"{unit} is busy")
+        if WORK.exists():
+            shutil.rmtree(WORK)
+        sp.run(["systemctl", "start", "image-build.service"], check=True)
         try:
-            publish(cloud_cli(token, Path(tmp) / "cli.toml"), raw, meta, job, record)
+            meta = json.loads(REPORT.read_text())
+            require(meta["revision"] == revision, "Controller revision changed")
+            print(json.dumps(meta, indent=2))
+            if args.apply:
+                approve(meta)
+            else:
+                print("Preview only. No provider calls.")
         finally:
-            path.write_text(json.dumps(record, indent=2))
-            print(f"Check private inventory {path} and remaining resources tagged import-job={job}")
+            if read("systemctl", "show", "-p", "ActiveState", "--value", "image-publish") in ("inactive", "failed"):
+                shutil.rmtree(WORK)
 
 
 if __name__ == "__main__":

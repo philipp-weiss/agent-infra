@@ -53,6 +53,7 @@
           openssh
           python3
           qemu-utils
+          systemd
         ];
         runtimeEnv = {
           IMAGE_TOOLS = "${./infra/image}";
@@ -122,6 +123,7 @@
           projectSecrets
           ./modules/control-management.nix
           ./hosts/control-01
+          { _module.args.imagePublisher = publisher; }
           {
             environment.systemPackages = [
               cli
@@ -186,6 +188,20 @@
             }
             ''
               ${publisher}/bin/sandbox-image --help
+              ${pkgs.openssh}/bin/ssh-keygen -q -t mldsa44-ed25519 -N "" -f "$PWD/host"
+              sed "s|^HostKey .*|HostKey $PWD/host|i" \
+                ${
+                  self.nixosConfigurations.control-01.config.environment.etc."ssh/sshd_config".source
+                } > sshd_config
+              for user in admin image-preview; do
+                ${pkgs.openssh}/bin/sshd -T -f "$PWD/sshd_config" -C "user=$user,addr=10.77.0.2" > "$user"
+                grep -Fx 'AuthenticationMethods publickey,publickey' "$user"
+              done
+              grep -Fx 'ForceCommand none' admin
+              grep -Fx 'PermitTTY yes' admin
+              grep -Fx 'ForceCommand /run/wrappers/bin/sudo -n ${publisher}/bin/sandbox-image --preview' image-preview
+              grep -Fx 'PermitTTY no' image-preview
+              grep -Fx 'DisableForwarding yes' image-preview
               python3 -B ${./infra/image}/test_publish.py
               shellcheck ${./scripts/control-token} ${./scripts/sandbox-image} ${./infra/image}/*.sh
               bash ${./infra/image}/test-writer.sh ${./infra/image}/write-rescue.sh
@@ -360,7 +376,16 @@
             && builtins.any (cmd: cmd.command == "ALL" && builtins.elem "NOPASSWD" cmd.options) rule.commands
           ) control.security.sudo.extraRules;
           assert control.services.openssh.enable && !control.services.openssh.openFirewall;
-          assert control.services.openssh.settings.AllowUsers == [ "admin@10.77.0.2" ];
+          assert
+            control.services.openssh.settings.AllowUsers == [
+              "admin@10.77.0.2"
+              "image-preview@10.77.0.2"
+            ];
+          assert control.systemd.services.image-build.serviceConfig.User == "image-build";
+          assert !(control.systemd.services.image-build.serviceConfig ? LoadCredential);
+          assert control.systemd.services.image-publish.serviceConfig.User == "image-publish";
+          assert builtins.elem "token:/run/agenix/image-publisher-token"
+            control.systemd.services.image-publish.serviceConfig.LoadCredential;
           assert control.networking.firewall.interfaces.wg-admin.allowedTCPPorts == [ 22 ];
           assert control.networking.firewall.allowedUDPPorts == [ 51820 ];
           assert

@@ -4,7 +4,7 @@ set -euo pipefail
 writer=$1
 umask 077
 [[ $(hostname) == control-01 ]]
-tmp=$(mktemp -d /run/image.XXXXXXXX)
+tmp=$(mktemp -d "${RUNTIME_DIRECTORY:?}/image.XXXXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 ssh-keygen -q -t ed25519 -C image-import -N '' -f "$tmp/key"
 cat "$tmp/key.pub"
