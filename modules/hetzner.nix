@@ -5,6 +5,8 @@
     ./disk.nix
   ];
 
+  console.keyMap = "de";
+
   networking.useDHCP = true;
   networking.firewall.enable = true;
 

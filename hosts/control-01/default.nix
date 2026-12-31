@@ -1,6 +1,13 @@
-{ lib, ... }:
+{
+  config,
+  lib,
+  pkgs,
+  ...
+}:
 let
   domain = "headscale.pweiss.org";
+  hs = config.services.headscale;
+  headscaleUsers = [ "philipp" ];
 in
 {
   imports = [
@@ -48,6 +55,38 @@ in
       dns.override_local_dns = false;
       policy.path = ./policy.json;
     };
+  };
+  # Ensure local accounts exist without deleting users or changing device ownership.
+  systemd.services.headscale-users = {
+    description = "Ensure declared Headscale users exist";
+    wantedBy = [ "multi-user.target" ];
+    requires = [ "headscale.service" ];
+    after = [ "headscale.service" ];
+    partOf = [ "headscale.service" ];
+    path = [
+      hs.package
+      pkgs.jq
+    ];
+    serviceConfig = {
+      Type = "oneshot";
+      User = hs.user;
+      Group = hs.group;
+      RemainAfterExit = true;
+      Restart = "on-failure";
+      RestartSec = "5s";
+    };
+    startLimitIntervalSec = 120;
+    startLimitBurst = 6;
+    script = ''
+      set -euo pipefail
+      users=$(headscale users list --output json)
+      for name in ${lib.escapeShellArgs headscaleUsers}; do
+        count=$(jq -er --arg name "$name" '[(. // [])[] | select(.name == $name)] | length' <<< "$users")
+        if [[ $count == 0 ]]; then
+          headscale users create "$name"
+        fi
+      done
+    '';
   };
   services.caddy = {
     enable = true;
