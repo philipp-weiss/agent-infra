@@ -59,7 +59,7 @@ tofu -chdir=infra/control test
 The configuration targets a CX23 in Falkenstein with IPv4, IPv6, backups,
 delete and rebuild protection. The firewall attaches at creation and permits
 inbound TCP 80/443 and UDP 51820. The initial image is Debian 13.
-**Do not apply yet.** The image has no management tunnel and public SSH
+The image has no management tunnel and public SSH
 is blocked. Follow the [console installation runbook](infra/control/INSTALL.md) first.
 Coordinate rebuild protection with the installation procedure.
 
@@ -90,7 +90,11 @@ decryption only. Clear your clipboard after pasting.
 
 Once the bootstrap key exists and OpenTofu is initialized, run
 `./scripts/control-token plan`. This passes the decrypted token to the
-OpenTofu process via its environment. The helper has no apply command.
+OpenTofu process via its environment.
+After completing the pre-provisioning checks in the installation runbook,
+run `./scripts/control-token apply` in an interactive terminal. Review the
+fresh plan. For initial creation expect only the controller and its firewall.
+Type `yes` only to start billable provisioning. This step does not install NixOS.
 
 ### Private controller access
 

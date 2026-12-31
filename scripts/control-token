@@ -6,12 +6,16 @@ umask 077
 cd "$(dirname "$0")/.."
 unset HCLOUD_TOKEN TF_LOG TF_LOG_PATH TF_LOG_PROVIDER TF_LOG_CORE
 case ${1:-} in
-  store|verify|plan) ;;
-  *) echo "Usage: $0 store|verify|plan" >&2; exit 2 ;;
+  store|verify|isos|plan|apply) ;;
+  *) echo "Usage: $0 store|verify|isos|plan|apply" >&2; exit 2 ;;
 esac
 [[ $# == 1 ]] || { echo "Never pass the token as an argument." >&2; exit 2; }
 if [[ ${CONTROL_TOKEN_SHELL:-} != 1 ]]; then
   exec env CONTROL_TOKEN_SHELL=1 nix develop -c ./scripts/control-token "$1"
+fi
+if [[ $1 == apply && ! -t 0 ]]; then
+  echo "Apply requires an interactive terminal." >&2
+  exit 2
 fi
 file=private/hetzner-control.age
 valid() {
@@ -41,5 +45,19 @@ if [[ $1 == verify ]]; then
   echo "PASS: token decrypted offline. API access was not tested."
   exit 0
 fi
+if [[ $1 == isos ]]; then
+  catalogue=$(HCLOUD_TOKEN="$token" hcloud iso list -o noheader -o columns=id,architecture,name,description)
+  unset token
+  [[ -n $catalogue ]] || { echo "Hetzner returned an empty ISO catalogue." >&2; exit 1; }
+  awk 'tolower($0) ~ /nix[ _-]*os/ { print; found=1 }
+       END { if (!found) print "No NixOS ISO found in the project catalogue." }' <<< "$catalogue"
+  exit 0
+fi
 mkdir -p "$HOME/.local/state/agent-infra/control"
+# Keep both operations on the same workspace and prevent injected CLI flags.
+unset TF_CLI_ARGS TF_CLI_ARGS_apply TF_CLI_ARGS_plan TF_INPUT
+export TF_WORKSPACE=default
+if [[ $1 == apply ]]; then
+  HCLOUD_TOKEN="$token" exec tofu -chdir=infra/control apply -auto-approve=false
+fi
 HCLOUD_TOKEN="$token" exec tofu -chdir=infra/control plan -input=false

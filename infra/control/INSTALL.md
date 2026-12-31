@@ -6,6 +6,9 @@ the installed system until enrollment and recovery are ready.
 
 ## Before provisioning
 
+- Run `./scripts/control-token isos` on WSL to list NixOS matches by ID,
+  architecture, name and description. Choose x86 for the CX23. Confirm
+  compatibility with Hetzner if the architecture is unspecified.
 - Confirm the project, x86_64 NixOS installer ISO availability and access
   to the Hetzner web console. Arrange console recovery with that ISO.
   Check the workstation supports WireGuard, has sudo access and has no

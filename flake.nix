@@ -127,6 +127,7 @@
             pkgs.age
             pkgs.age-plugin-yubikey
             pkgs.git
+            pkgs.hcloud
             pkgs.nixfmt
             pkgs.opentofu
           ];
