@@ -1,7 +1,7 @@
 # agent-infra
 
 A NixOS sandbox for each coding project. The initial flake provides a development
-shell and formatting check on x86_64 Linux. VM provisioning is still planned.
+shell and formatting check on x86_64 Linux. OpenTofu describes the controller VM. Sandbox provisioning is still planned.
 
 ## Local development
 
@@ -43,9 +43,71 @@ The list shows configured profiles. The preview reads the selected profile
 (default `sandbox-01`) and reports its platform, tools and access settings.
 It does not query Hetzner, reserve names or create resources.
 
-Private management access and provisioning are pending. Keep the controller
-off the tailnet it coordinates. Only the HTTPS service and HTTP redirect
-are intended for public access. Keep cloud API credentials out of sandboxes.
+### Controller provisioning preview
+
+Run these checks from the repository root. The test uses a mock provider,
+requires no Hetzner token and creates no cloud resources.
+
+```sh
+nix develop
+tofu -chdir=infra/control init -lockfile=readonly
+tofu -chdir=infra/control fmt -check
+tofu -chdir=infra/control validate
+tofu -chdir=infra/control test
+```
+
+The configuration targets a CX23 in Falkenstein with IPv4, IPv6, backups,
+delete and rebuild protection. The firewall attaches at creation and permits
+inbound TCP 80/443 and UDP 51820. The initial image is Debian 13.
+**Do not apply yet.** The image has no management tunnel and public SSH
+is blocked. Follow the [console installation runbook](infra/control/INSTALL.md) first.
+Coordinate rebuild protection with the installation procedure.
+
+Before a live plan, register a dedicated bootstrap SSH public key named
+`control-01-bootstrap` in the separate agent-infra project. Supply that
+project's token only to the operator's OpenTofu process via `HCLOUD_TOKEN`
+from a YubiKey-backed secret. Never put it in HCL, shell history or a VM.
+Use the default workspace. Local state belongs under
+`~/.local/state/agent-infra/control/`. Use a private directory (0700),
+restrict file creation with `umask 077`, and keep saved plans there too.
+Keep the provider lock file under version control.
+
+### Operator token
+
+In the dedicated Hetzner project, create a token for the workstation.
+Read access is enough for the preview. Provisioning later requires write
+access. From the repository root, run these commands individually.
+
+```sh
+./scripts/control-token store
+./scripts/control-token verify
+```
+
+Paste the token only at the hidden terminal prompt. The helper encrypts it
+to the project YubiKey recipient in ignored `private/hetzner-control.age`
+and refuses to overwrite an existing file. Verification checks local
+decryption only. Clear your clipboard after pasting.
+
+Once the bootstrap key exists and OpenTofu is initialized, run
+`./scripts/control-token plan`. This passes the decrypted token to the
+OpenTofu process via its environment. The helper has no apply command.
+
+### Private controller access
+
+The optional `controlManagement` module uses a dedicated WireGuard tunnel
+independent of Headscale. It is disabled until enrollment. Keep the controller
+off the tailnet it coordinates and cloud API credentials out of sandboxes.
+
+- Verify the addresses do not overlap workstation routes. Use a fresh WSL
+  peer with address `10.77.0.2/32`, AllowedIPs `10.77.0.1/32` and endpoint
+  `headscale.pweiss.org:51820` after verifying DNS and the controller peer key.
+  Keep both private keys encrypted with YubiKey-backed agenix-rekey.
+- Set `age.rekey.hostPubkey` to the verified controller recipient and set
+  `controlManagement.workstationPublicKey` and `controlManagement.rekeyFile`
+  (encrypted controller WireGuard key) before enabling `controlManagement.enable`.
+- Permit public TCP 80/443 and UDP 51820. SSH is limited to the workstation
+  on `wg-admin`. Forwarding is disabled. Verify console recovery and test
+  access with the tunnel up and down before relying on it.
 
 ## Sandbox host
 
@@ -98,8 +160,10 @@ in parallel. The extension does not create them automatically.
 
 **Both hosts are evaluation targets. Do not install them yet.** The
 dedicated coordinator uses Caddy on TCP 80/443 and Headscale on loopback.
-Choose a public hostname for `hosts/control-01/default.nix`, replace the
-`.invalid` placeholder and point DNS directly at that VM. Set up an
+Once the VM has a public IPv4 address, create an explicit A record for
+`headscale.pweiss.org` pointing directly to `control-01`. Verify that the
+A record and any AAAA record resolve only to this VM before connecting
+clients. Do not rely on wildcard DNS or proxy through another host. Set up an
 administrative access and recovery path before installation. Back up
 Headscale state and protect the coordinator separately from the agents.
 
@@ -135,7 +199,7 @@ The workstation address must match its actual Headscale assignment.
   agentSandbox = {
     headscale = {
       enable = true;
-      serverURL = "https://headscale.example.invalid";
+      serverURL = "https://headscale.pweiss.org";
       rekeyFile = ../../secrets/sandbox-01-enrollment.age;
     };
     ssh = {
@@ -163,7 +227,7 @@ OpenSSH requires both signatures. Keep the software key encrypted with an
 independent passphrase on the client. Never copy a private SSH key to Git
 or forward a workstation agent into a sandbox.
 
-Control accepts only admin once a private management path is configured.
+Control accepts only admin from the management workstation over WireGuard.
 Sandbox SSH opens only on tailscale0, with admin limited to the workstation
 tailnet IPv4 address. Tailscale SSH stays disabled. Android access is pending
 a compatible two-key client and a separate enrollment design. Adding a third
@@ -186,7 +250,7 @@ the agent early. OpenSSH can cache both identities, including the FIDO
 handle. New authentications still require hardware verification and touch.
 No SSH connections are multiplexed or agents forwarded.
 
-Before connecting, configure private name resolution for both hosts and
+Before connecting, configure private name resolution for the sandbox and
 verify the hybrid public host keys through the provider console. Put the
 verified full public keys in `~/.ssh/known_hosts_agent_infra`, one line per
 host prefixed by its hostname. Unknown or changed host keys are rejected.
@@ -196,11 +260,23 @@ Use `ssh -G -F client/ssh_config sandbox-dev` to inspect settings offline.
 
 From an unprivileged WSL account with OpenSSH 10.6 or newer and Nix, run
 `./scripts/test-ssh --offline` to check that one valid hybrid signature only
-achieves partial authentication. Run `./scripts/test-ssh sandbox-dev` to
-repeat that check and then authenticate with both real development keys.
-Enter the development key passphrase and FIDO PIN locally and touch the key.
+achieves partial authentication. To repeat that check and then authenticate with both keys for a profile,
+run one of the following commands.
+
+```sh
+./scripts/test-ssh sandbox-dev
+./scripts/test-ssh sandbox-admin
+./scripts/test-ssh control
+```
+
+Enter the selected key’s passphrase and FIDO PIN locally and touch the key.
+All three profiles use the sandbox policy for this test.
 
 The client connects to a temporary sshd over pipes. No port opens. The
 test uses the generated sandbox policy with the local username, temporary
 host key and authorized keys, PAM disabled and a fixed command. It bypasses
 agent caching. Network rules, VM accounts and PAM still require live tests.
+
+## TODO
+
+- [ ] Test SSH and agenix recovery with the backup YubiKey once it arrives.

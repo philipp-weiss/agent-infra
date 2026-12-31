@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+# Keep the operator token local, outside the flake and VM configurations.
+set +x
+set -euo pipefail
+umask 077
+cd "$(dirname "$0")/.."
+unset HCLOUD_TOKEN TF_LOG TF_LOG_PATH TF_LOG_PROVIDER TF_LOG_CORE
+case ${1:-} in
+  store|verify|plan) ;;
+  *) echo "Usage: $0 store|verify|plan" >&2; exit 2 ;;
+esac
+[[ $# == 1 ]] || { echo "Never pass the token as an argument." >&2; exit 2; }
+if [[ ${CONTROL_TOKEN_SHELL:-} != 1 ]]; then
+  exec env CONTROL_TOKEN_SHELL=1 nix develop -c ./scripts/control-token "$1"
+fi
+file=private/hetzner-control.age
+valid() {
+  [[ -n $1 && $1 != *[[:space:]]* ]] || {
+    echo "Token is empty or contains whitespace." >&2
+    return 1
+  }
+}
+if [[ $1 == store ]]; then
+  mkdir -p private
+  [[ ! -e $file ]] || { echo "Token already stored. Refusing to overwrite." >&2; exit 1; }
+  IFS= read -r -s -p "Hetzner agent-infra API token: " token </dev/tty
+  echo >&2
+  valid "$token"
+  tmp=$(mktemp private/.token.XXXXXXXX)
+  trap 'rm -f -- "$tmp"' EXIT
+  printf '%s' "$token" | age -R secrets/yubikey-recipient.pub > "$tmp"
+  unset token
+  grep -aq '^-> mlkem768p256tagv2 ' "$tmp"
+  ln -T "$tmp" "$file"
+  echo "Encrypted token stored locally."
+  exit 0
+fi
+token=$(age -d -i secrets/yubikey-identity.pub "$file")
+valid "$token"
+if [[ $1 == verify ]]; then
+  echo "PASS: token decrypted offline. API access was not tested."
+  exit 0
+fi
+mkdir -p "$HOME/.local/state/agent-infra/control"
+HCLOUD_TOKEN="$token" exec tofu -chdir=infra/control plan -input=false

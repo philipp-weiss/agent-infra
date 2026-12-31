@@ -1,0 +1,72 @@
+#!/usr/bin/env bash
+# Exchange only the public age recipient over a temporary point-to-point link.
+set -euo pipefail
+umask 077
+cd "$(dirname "$0")/.."
+iface=wg-enroll
+server=10.77.0.1
+client=10.77.0.2
+port=8123
+admin=()
+opened=false
+created=false
+tmp=$(mktemp -d)
+cleanup() {
+  if $opened; then iptables -D INPUT "${rule[@]}" || true; fi
+  if $created; then "${admin[@]}" ip link del "$iface" || true; fi
+  rm -rf -- "$tmp"
+}
+trap cleanup EXIT
+trap 'exit 1' INT TERM
+link() {
+  "${admin[@]}" ip link add "$iface" type wireguard
+  created=true
+  "${admin[@]}" ip addr add "$1/32" dev "$iface"
+  "${admin[@]}" ip link set "$iface" up
+  "${admin[@]}" ip route add "$2/32" dev "$iface"
+}
+case ${1:-} in
+  console)
+    if [[ $EUID != 0 || ! -e /run/current-system ]] || ! mountpoint -q /mnt; then
+      echo "Run as root from the NixOS installer after mounting the target at /mnt." >&2
+      exit 1
+    fi
+    identity=/mnt/var/lib/agenix/host.agekey
+    install -d -m 0700 /mnt/var/lib/agenix
+    if [[ ! -e $identity ]]; then
+      age-keygen -o "$identity" 2>"$tmp/generate.log" || { echo "Identity creation failed" >&2; exit 1; }
+    fi
+    age-keygen -y "$identity" > "$tmp/recipient"
+    grep -q '^age1pq1' "$tmp/recipient"
+    link "$server" "$client"
+    wg genkey | wg set "$iface" private-key /dev/stdin listen-port 51820 \
+      peer "$(cat hosts/control-01/workstation-wireguard.pub)" allowed-ips "$client/32"
+    rule=(-i "$iface" -s "$client" -d "$server" -p tcp --dport "$port" -j ACCEPT)
+    iptables -I INPUT "${rule[@]}"
+    opened=true
+    printf 'Temporary peer: %s\nRecipient digest: ' "$(wg show "$iface" public-key)"
+    sha256sum < "$tmp/recipient"
+    echo "Waiting up to 10 minutes for the workstation."
+    timeout 600 nc -N -l "$server" "$port" < "$tmp/recipient" >/dev/null
+    ;;
+  receive)
+    [[ $# == 4 && $2 =~ ^[0-9.]+$ && $3 =~ ^[a-zA-Z0-9+/]{43}=$ && $4 =~ ^[a-f0-9]{64}$ ]] || {
+      echo "Usage: $0 receive SERVER_IPV4 TEMPORARY_PEER SHA256" >&2
+      exit 2
+    }
+    target=hosts/control-01/host-age.pub
+    [[ ! -e $target ]] || { echo "Recipient already exists." >&2; exit 1; }
+    sudo -v
+    admin=(sudo)
+    link "$client" "$server"
+    age -d -i secrets/yubikey-identity.pub secrets/workstation-wireguard.age |
+      sudo wg set "$iface" private-key /dev/stdin peer "$3" endpoint "$2:51820" allowed-ips "$server/32"
+    timeout 20 nc -d "$server" "$port" | head -c 4096 > "$tmp/recipient"
+    printf '%s  %s\n' "$4" "$tmp/recipient" | sha256sum -c -
+    grep -Eq '^age1pq1[a-z0-9]+$' "$tmp/recipient"
+    [[ $(wc -l < "$tmp/recipient") == 1 ]]
+    (set -C; cat "$tmp/recipient" > "$target")
+    echo "Verified $target. Review before staging."
+    ;;
+  *) echo "Use console or receive. See infra/control/INSTALL.md." >&2; exit 2 ;;
+esac

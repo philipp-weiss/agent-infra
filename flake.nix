@@ -81,6 +81,10 @@
         inherit system;
         modules = [
           disko.nixosModules.disko
+          agenix.nixosModules.default
+          agenix-rekey.nixosModules.default
+          projectSecrets
+          ./modules/control-management.nix
           ./hosts/control-01
           { environment.systemPackages = [ cli ]; }
         ];
@@ -104,16 +108,31 @@
 
       formatter.${system} = pkgs.nixfmt;
 
-      devShells.${system}.default = pkgs.mkShellNoCC {
-        packages = [
-          (pkgs.extend agenix-rekey.overlays.default).agenix-rekey
-          pkgs.age
-          pkgs.age-plugin-yubikey
-          pkgs.git
-          pkgs.nixfmt
-        ];
-      };
+      devShells.${system} = {
+        bootstrap = pkgs.mkShellNoCC {
+          packages = with pkgs; [
+            age
+            age-plugin-yubikey
+            iproute2
+            iptables
+            netcat-openbsd
+            shellcheck
+            wireguard-tools
+          ];
+        };
 
+        default = pkgs.mkShellNoCC {
+          packages = [
+            (pkgs.extend agenix-rekey.overlays.default).agenix-rekey
+            pkgs.age
+            pkgs.age-plugin-yubikey
+            pkgs.git
+            pkgs.nixfmt
+            pkgs.opentofu
+          ];
+        };
+
+      };
       checks.${system} = {
         cli =
           pkgs.runCommand "check-sandbox-cli"
@@ -181,7 +200,12 @@
             # Evaluate the future control SSH policy without enabling it on the host.
             control =
               (self.nixosConfigurations.control-01.extendModules {
-                modules = [ { services.openssh.enable = true; } ];
+                modules = [
+                  {
+                    age.rekey.hostPubkey = "age1pq1test";
+                    controlManagement.enable = true;
+                  }
+                ];
               }).config;
             settings = {
               enable = true;
@@ -236,6 +260,17 @@
               "dev"
             ];
           assert !(policyFails control);
+          assert control.services.openssh.enable && !control.services.openssh.openFirewall;
+          assert control.services.openssh.settings.AllowUsers == [ "admin@10.77.0.2" ];
+          assert control.networking.firewall.interfaces.wg-admin.allowedTCPPorts == [ 22 ];
+          assert control.networking.firewall.allowedUDPPorts == [ 51820 ];
+          assert
+            control.networking.wireguard.interfaces.wg-admin.privateKeyFile == "/run/agenix/control-wireguard";
+          assert
+            map (peer: peer.allowedIPs) control.networking.wireguard.interfaces.wg-admin.peers
+            == [ [ "10.77.0.2/32" ] ];
+          assert !control.services.tailscale.enable;
+          assert control.boot.kernel.sysctl."net.ipv4.ip_forward" == 0;
           assert control.services.openssh.settings.AuthenticationMethods == "publickey,publickey";
           assert !(builtins.elem 22 control.networking.firewall.allowedTCPPorts);
           assert !(policyFails host);
@@ -302,7 +337,7 @@
           '';
 
         format = pkgs.runCommand "check-nix-format" { } ''
-          ${pkgs.nixfmt}/bin/nixfmt --check ${./packages/sandbox.nix} ${./flake.nix} ${./modules/sandbox.nix} ${./modules/ssh.nix} ${./modules/ssh-policy.nix} ${./modules/agent-network.nix} ${./hosts/sandbox-01/default.nix} ${./modules/disk.nix} ${./modules/hetzner.nix} ${./hosts/control-01/default.nix}
+          ${pkgs.nixfmt}/bin/nixfmt --check ${./packages/sandbox.nix} ${./flake.nix} ${./modules/sandbox.nix} ${./modules/ssh.nix} ${./modules/ssh-policy.nix} ${./modules/agent-network.nix} ${./modules/control-management.nix} ${./hosts/sandbox-01/default.nix} ${./modules/disk.nix} ${./modules/hetzner.nix} ${./hosts/control-01/default.nix}
           touch "$out"
         '';
       };

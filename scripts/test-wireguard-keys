@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# Run from WSL with the project YubiKey attached.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+if [[ ${1:-} != --in-shell ]]; then
+  exec nix develop -c ./scripts/test-wireguard-keys --in-shell
+fi
+for peer in control workstation; do
+  name="$peer-wireguard"
+  if ! age --decrypt -i secrets/yubikey-identity.pub "secrets/$name.age" |
+    wg pubkey | cmp -s - "hosts/control-01/$name.pub"; then
+    echo "FAIL: could not verify $peer WireGuard key" >&2
+    exit 1
+  fi
+  echo "PASS: $peer WireGuard key matches its public key"
+done

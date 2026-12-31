@@ -1,12 +1,17 @@
 { lib, ... }:
 let
-  domain = "headscale.example.invalid";
+  domain = "headscale.pweiss.org";
 in
 {
   imports = [
     ../../modules/hetzner.nix
     (import ../../modules/ssh-policy.nix [ "admin" ])
   ];
+  controlManagement = {
+    enable = lib.mkDefault false;
+    workstationPublicKey = lib.trim (builtins.readFile ./workstation-wireguard.pub);
+    rekeyFile = ../../secrets/control-wireguard.age;
+  };
   users.users.admin = {
     isNormalUser = true;
     homeMode = "0700";

@@ -1,5 +1,6 @@
 Host control
-    HostName control-01
+    HostName 10.77.0.1
+    HostKeyAlias control-01
     User admin
     IdentityFile ~/.ssh/id_control_admin_mldsa44
     IdentityFile ~/.ssh/id_control_admin
