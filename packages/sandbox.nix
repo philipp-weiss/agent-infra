@@ -27,6 +27,8 @@ pkgs.writeShellApplication {
     ${pkgs.lib.optionalString (publisher != null) ''
       if [[ $# == 1 && $1 == list ]]; then
         exec ${publisher}/bin/sandbox-image --list-projects
+      elif [[ $# == 2 && ( $1 == status || $1 == destroy ) ]]; then
+        exec ${publisher}/bin/sandbox-image "--$1-project=$2"
       elif [[ $# == 4 && $1 == create && $3 == --from ]]; then
         exec ${publisher}/bin/sandbox-image --create-project="$2" --from="$4"
       elif [[ $# == 1 && $1 == profiles ]]; then
@@ -44,6 +46,8 @@ pkgs.writeShellApplication {
             ''
               echo "sandbox profiles                List configured sandbox profiles"
               echo "sudo sandbox list               List recorded projects"
+              echo "sudo sandbox status NAME        Check VM, firewall and Headscale membership"
+              echo "sudo sandbox destroy NAME       Permanently delete project after confirmation"
               echo "sudo sandbox create NAME --from JOB    Retain one billable project VM"
             ''
         }

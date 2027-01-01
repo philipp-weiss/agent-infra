@@ -301,18 +301,164 @@ def jobs():
         yield data
 
 
+LIFECYCLE = Path("/var/lib/sandbox-lifecycle")
+
+
+def lifecycle_path(item):
+    require(re.fullmatch("img-[0-9a-f]{16}", item["job"]), "Invalid project job")
+    return LIFECYCLE / (item["job"] + ".json")
+
+
+def target(item):
+    ids = item["resources"]
+    require(re.fullmatch("enroll-[0-9a-f]{32}", item["enrollment"]), "Invalid enrollment")
+    require(all(type(ids.get(k)) is int and ids[k] > 0 for k in ("server", "firewall", "network"))
+            and type(item["snapshot"]) is int and item["snapshot"] > 0, "Invalid project IDs")
+    return dict(job=item["job"], project=project_name(item["project"]), enrollment=item["enrollment"],
+                snapshot=item["snapshot"], server=ids["server"], firewall=ids["firewall"], network=ids["network"])
+
+
+def lifecycle_state(item):
+    path = lifecycle_path(item)
+    if not path.exists():
+        return item["status"]
+    data = json.loads(path.read_text())
+    require(data["target"] == target(item) and data["status"] in ("destroying", "destroyed"),
+            "Lifecycle record mismatch")
+    return data["status"]
+
+
+def mark(item, status):
+    LIFECYCLE.mkdir(mode=0o700, exist_ok=True)
+    path = lifecycle_path(item)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(dict(target=target(item), status=status)))
+    tmp.replace(path)
+
+
+def project_node(t, root=Path("/var/lib")):
+    filename = t["enrollment"] + ".json"
+    gate = json.loads((root / "sandbox-gate" / filename).read_text())
+    receipt = json.loads((root / "sandbox-preauth" / filename).read_text())
+    proof = json.loads((root / "sandbox-bootstrap" / (t["enrollment"] + ".joined")).read_text())
+    require(gate["job"] == t["enrollment"] and all(gate[k] == t[k] for k in
+            ("server", "firewall", "network", "snapshot")), "Gate receipt mismatch")
+    require(receipt["project"] == t["project"] and receipt["server"] == t["server"]
+            and receipt["status"] == "enrolled" and type(receipt["node"]) is int and receipt["node"] > 0
+            and sorted(receipt["ips"]) == sorted(proof["ips"]), "Project receipt mismatch")
+    rows = json.loads(read("headscale", "nodes", "list", "--output", "json")) or []
+    found = [n for n in rows if n["id"] == receipt["node"] or n.get("node_key") == proof["node_key"]
+             or t["project"] in (n.get("name"), n.get("given_name"))]
+    if not found:
+        return None
+    require(len(found) == 1, "Ambiguous Headscale identity")
+    node = found[0]
+    require(node["id"] == receipt["node"] and node["name"] == t["project"]
+            and node["tags"] == ["tag:sandbox"] and node["node_key"] == proof["node_key"]
+            and sorted(node["ip_addresses"]) == sorted(receipt["ips"])
+            and (node.get("pre_auth_key") or {}).get("id") == receipt["key_id"],
+            "Headscale identity changed")
+    return dict(id=node["id"], online=node.get("online", False), ips=receipt["ips"])
+
+
+def cloud_state(call, t):
+    require(isolated_controller(call)["id"] != t["server"], "Refusing controller")
+    result = {}
+    for kind in ("server", "firewall", "network"):
+        rows = call(kind, "list", output=True)
+        require(isinstance(rows, list), "Invalid cloud inventory")
+        matches = [r for r in rows if r["id"] == t[kind] or r["name"] == t["job"]
+                   or (r.get("labels") or {}).get("sandbox-project") == t["project"]
+                   or (r.get("labels") or {}).get("import-job") == t["job"]]
+        if not matches:
+            continue
+        require(kind != "network" and len(matches) == 1 and matches[0]["id"] == t[kind],
+                f"Unexpected {kind} membership")
+        obj = owned(call, kind, t[kind], t["job"])
+        require(obj["labels"].get("sandbox-project") == t["project"]
+                and obj["labels"].get("enroll-job") == t["enrollment"], "Project labels changed")
+        result[kind] = obj
+    if "server" in result:
+        vm = result["server"]
+        require("firewall" in result and not vm["volumes"] and not vm["private_net"]
+                and not vm["rescue_enabled"] and vm["image"]["id"] == t["snapshot"]
+                and vm["public_net"]["firewalls"] == [{"id": t["firewall"], "status": "applied"}],
+                "Unexpected server configuration")
+    if "firewall" in result:
+        fw = result["firewall"]
+        attachments = fw["applied_to"] or []
+        require(not fw["rules"] and len(attachments) == int("server" in result)
+                and all(a["type"] == "server" and a["server"]["id"] == t["server"] for a in attachments),
+                "Unexpected firewall rules or attachments")
+    return result
+
+
+def destroy_cloud(call, t):
+    current = cloud_state(call, t)
+    for kind in ("server", "firewall"):
+        if kind in current:
+            delete_owned(call, kind, t[kind], t["job"])
+            current = cloud_state(call, t)
+            require(kind not in current, f"Could not verify {kind} deletion")
+    require(not current, "Project resources remain")
+
+
+def manage_project(name, destroy, revision):
+    project_name(name)
+    items = [i for i in projects() if i["project"] == name]
+    require(len(items) == 1, "Expected exactly one active project. Check sudo sandbox list")
+    item = items[0]
+    print(f"{name}  {item['status']}  {item['job']}  resources={item.get('resources', {})}", flush=True)
+    require(item["status"] in ("enrolled", "destroying"),
+            "Incomplete enrollment. Inspect the job and cloud inventory manually")
+    t = target(item)
+    inventory = TOKEN.parent / "enrollment-inventory"
+    check_token(inventory)
+    with tempfile.TemporaryDirectory() as tmp:
+        call = cloud_cli(inventory.read_text().strip(), Path(tmp) / "cli.toml")
+        current = cloud_state(call, t)
+        node = project_node(t)
+        print("VM:", current.get("server", {}).get("status", "absent"),
+              "Firewall:", "attached" if "server" in current else ("unused" if current else "absent"),
+              "Headscale:", json.dumps(node))
+        if not destroy:
+            return
+        require(sys.stdin.isatty(), "Destroy requires an interactive terminal")
+        check_token(TOKEN)
+        action = f"destroy {name} {t['server']}"
+        print("Permanently delete the project VM including all disk data, its firewall and Headscale node.")
+        require(input(f"Type {action} to continue: ") == action, "Cancelled")
+        require(cloud_state(call, t).keys() == current.keys() and project_node(t) == node,
+                "Project changed during confirmation")
+        mark(item, "destroying")
+        if node:
+            sp.run(["headscale", "nodes", "delete", "--identifier", str(node["id"]), "--force"], check=True)
+        require(project_node(t) is None, "Headscale node still present")
+        with APPROVAL.open("x") as stream:
+            json.dump(dict(job=t["job"], meta=dict(revision=revision, destroy=t)), stream)
+        try:
+            sp.run(["systemctl", "start", "image-publish.service"], check=True)
+        finally:
+            APPROVAL.unlink(missing_ok=True)
+        require(not cloud_state(call, t) and project_node(t) is None, "Teardown incomplete")
+        mark(item, "destroyed")
+        print(f"Destroyed {name}. Kept the base snapshot and historical records.")
+
+
 def projects():
     for data in jobs():
         if "project" in data:
             project_name(data["project"])
-            yield data
+            state = lifecycle_state(data)
+            if state != "destroyed":
+                yield dict(data, status=state)
 
 
 def project_preflight(name, meta):
     project_name(name)
     validated = False
     for item in jobs():
-        require(item.get("project") != name, "Project already recorded. Check sandbox list before retrying.")
+        require(item.get("project") != name or lifecycle_state(item) == "destroyed", "Project already recorded. Check sandbox list before retrying.")
         if (item.get("candidate") == meta["candidate"] and item.get("snapshot") == meta["snapshot"]
                 and item.get("status") == "passed" and item.get("cleanup") == "verified"
                 and len(item.get("clones", [])) == 2):
@@ -554,6 +700,15 @@ def publish_worker(revision, credentials):
     job, meta = approval["job"], approval["meta"]
     require(re.fullmatch(r"img-[0-9a-f]{16}", job) and meta["revision"] == revision,
             "Approval does not match deployed revision")
+    if "destroy" in meta:
+        t = meta["destroy"]
+        record = json.loads((INVENTORY / (job + ".json")).read_text())
+        require(target(record) == t and record["status"] == "enrolled" and t["job"] == job,
+                "Destroy approval mismatch")
+        token = (credentials / "token").read_text().strip()
+        require(token and not re.search(r"\s", token), "Invalid API token")
+        with tempfile.TemporaryDirectory() as tmp:
+            return destroy_cloud(cloud_cli(token, Path(tmp) / "cli.toml"), t)
     raw = WORK / "sandbox.raw"
     if "candidate" not in meta:
         require(raw.stat().st_size == meta["bytes"] and checksum(raw) == meta["sha256"],
@@ -661,6 +816,8 @@ def build_report(revision):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--status-project", help=argparse.SUPPRESS)
+    mode.add_argument("--destroy-project", help=argparse.SUPPRESS)
     mode.add_argument("--list-projects", action="store_true", help=argparse.SUPPRESS)
     mode.add_argument("--create-project", metavar="NAME", help=argparse.SUPPRESS)
     parser.add_argument("--from", dest="candidate", metavar="JOB", help=argparse.SUPPRESS)
@@ -722,6 +879,8 @@ def main():
         for unit in ("image-build", "image-publish"):
             state = read("systemctl", "show", "-p", "ActiveState", "--value", unit)
             require(state in ("inactive", "failed"), f"{unit} is busy")
+        if args.status_project is not None or args.destroy_project is not None:
+            return manage_project(args.status_project or args.destroy_project, args.destroy_project is not None, revision)
         if args.test_enrollment is not None:
             for name in ("enrollment-tls", "enrollment-inventory"):
                 check_token(TOKEN.parent / name)

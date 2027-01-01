@@ -163,9 +163,109 @@ class Publication(unittest.TestCase):
             read.return_value = '[{"given_name":"demo"}]'
             with self.assertRaisesRegex(RuntimeError, "collision"):
                 p.project_preflight("demo", meta)
-            rows.append(dict(project="demo", status="incomplete"))
+            rows.append(dict(project="demo", status="incomplete", job=JOB))
             with self.assertRaisesRegex(RuntimeError, "already recorded"):
                 p.project_preflight("demo", meta)
+
+    def project_fixture(self):
+        item = dict(job=JOB, project="demo", status="enrolled", enrollment="enroll-" + "c"*32,
+                    resources=dict(server=5, firewall=3, network=7), snapshot=6)
+        labels = {"import-job": JOB, "enroll-job": item["enrollment"], "sandbox-project": "demo"}
+        self.live = {
+            "server": dict(self.builder, id=5, name=JOB, image=dict(id=6), labels=labels.copy()),
+            "firewall": dict(id=3, name=JOB, labels=labels.copy(), rules=[],
+                             applied_to=[dict(type="server", server=dict(id=5))])
+        }
+        def call(kind, cmd, *args, output=False):
+            self.events.append((kind, cmd, *args))
+            if cmd == "list":
+                return [self.live[kind]] if kind in self.live else []
+            if cmd == "describe":
+                if args[0] == "control-01":
+                    return self.ctrl
+                return self.live[kind]
+            self.assertEqual(cmd, "delete")
+            self.assertEqual(args, (self.live[kind]["id"],))
+            del self.live[kind]
+            if kind == "server":
+                self.live["firewall"]["applied_to"] = []
+        return item, call
+
+    def test_destroy_cloud_and_retry(self):
+        item, call = self.project_fixture()
+        with patch.object(p, "read", return_value="1"):
+            p.destroy_cloud(call, p.target(item))
+            p.destroy_cloud(call, p.target(item))
+        self.assertEqual([e for e in self.events if e[1] == "delete"],
+                         [("server", "delete", 5), ("firewall", "delete", 3)])
+
+    def test_destroy_partial(self):
+        item, call = self.project_fixture()
+        self.live.pop("server")
+        self.live["firewall"]["applied_to"] = []
+        with patch.object(p, "read", return_value="1"):
+            p.destroy_cloud(call, p.target(item))
+        self.assertEqual([e for e in self.events if e[1] == "delete"], [("firewall", "delete", 3)])
+
+    def test_destroy_refuses_drift(self):
+        for kind, change in (("server", dict(labels={})), ("server", dict(volumes=[2])),
+                             ("server", dict(id=1)), ("server", dict(image=dict(id=8))),
+                             ("firewall", dict(applied_to=[dict(type="label_selector")])),
+                             ("firewall", dict(rules=[{}]))):
+            item, call = self.project_fixture()
+            self.live[kind].update(change)
+            with patch.object(p, "read", return_value="1"), self.assertRaises(RuntimeError):
+                p.destroy_cloud(call, p.target(item))
+        self.assertFalse(any(e[1] == "delete" for e in self.events))
+
+    def test_node_receipt(self):
+        item, _ = self.project_fixture()
+        t = p.target(item)
+        node = dict(id=4, name="demo", tags=["tag:sandbox"], node_key="nodekey:abc",
+                    pre_auth_key=dict(id=9), ip_addresses=["100.64.0.4"], online=True)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for directory, suffix, data in (
+                    ("sandbox-gate", ".json", dict(t, job=t["enrollment"])),
+                    ("sandbox-bootstrap", ".joined", dict(node_key=node["node_key"], ips=node["ip_addresses"])),
+                    ("sandbox-preauth", ".json", dict(project="demo", server=5, node=4, status="enrolled",
+                                                       ips=node["ip_addresses"], key_id=9))):
+                (root / directory).mkdir()
+                (root / directory / (t["enrollment"] + suffix)).write_text(json.dumps(data))
+            with patch.object(p, "read", return_value=json.dumps([node])):
+                self.assertEqual(p.project_node(t, root)["id"], 4)
+            for changes in (dict(id=1), dict(tags=["tag:workstation"]), dict(node_key="other")):
+                with patch.object(p, "read", return_value=json.dumps([node | changes])), self.assertRaises(RuntimeError):
+                    p.project_node(t, root)
+
+    def test_manage_project(self):
+        item, call = self.project_fixture()
+        with tempfile.TemporaryDirectory() as tmp, patch.object(p, "read", return_value="1"), \
+                patch.object(p, "jobs", return_value=[item]), patch.object(p, "cloud_cli", return_value=call), \
+                patch.object(p, "TOKEN", Path(tmp) / "token"), patch.object(p, "check_token"), \
+                patch.object(p, "LIFECYCLE", Path(tmp) / "history"), patch.object(p.sys.stdin, "isatty", return_value=True), \
+                patch.object(p, "APPROVAL", Path(tmp) / "approval"), patch.object(p.sp, "run") as run, \
+                patch.object(p, "project_node", return_value=dict(id=4)) as node:
+            (Path(tmp) / "enrollment-inventory").write_text("fixture")
+            p.manage_project("demo", False, "rev")
+            with patch("builtins.input", return_value="demo"), self.assertRaisesRegex(RuntimeError, "Cancelled"):
+                p.manage_project("demo", True, "rev")
+            run.assert_not_called()
+            self.assertEqual(p.lifecycle_state(item), "enrolled")
+            def dispatch(args, check):
+                if args[0] == "headscale":
+                    self.assertEqual(args, ["headscale", "nodes", "delete", "--identifier", "4", "--force"])
+                    node.return_value = None
+                else:
+                    self.assertEqual(args, ["systemctl", "start", "image-publish.service"])
+                    approval = json.loads(p.APPROVAL.read_text())
+                    p.destroy_cloud(call, approval["meta"]["destroy"])
+            run.side_effect = dispatch
+            with patch("builtins.input", return_value="destroy demo 5"):
+                p.manage_project("demo", True, "rev")
+            self.assertFalse(p.APPROVAL.exists())
+            self.assertEqual(p.lifecycle_state(item), "destroyed")
+            self.assertEqual(list(p.projects()), [])
 
     def test_project_list(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(p, "INVENTORY", Path(tmp)), \

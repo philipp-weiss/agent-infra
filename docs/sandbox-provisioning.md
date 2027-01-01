@@ -313,7 +313,7 @@ incomplete jobs. It does not poll current VM health. The job and enrollment
 IDs link to the publisher record and `/var/lib/sandbox-preauth` receipt.
 Inspect both after interruption. Servers and firewalls may remain even
 on failure. Check the job labels before manual recovery. An existing
-record blocks duplicate creation. Automated teardown is pending.
+record blocks duplicate creation until verified teardown.
 
 The userspace Tailscale client resumes from root-only state under
 `/var/lib/sandbox-client` after reboot. Never publish an enrolled disk as
@@ -352,14 +352,49 @@ and interactive access are future steps.
    works. Check failed units, disk growth, Herdr and Pi after reboot.
    Test phone access separately once a compatible SSH client is available.
 
-## Failure and removal
+## Inspect and remove a project
 
-Expire outstanding enrollment keys and close the temporary link on failure.
-Keep failed instances quarantined and report their cost-bearing IDs. Require
-explicit approval before deleting a VM or project data. On teardown verify
-the recorded IDs, revoke the Headscale node, remove only that project's
-resources and reconcile inventory. Preserve the controller and approved
-base snapshot. Test interruption, retries and cleanup with a mock provider.
+Use the existing admin shell on `control-01`. The status command reads the
+Hetzner inventory with the read-only credential and compares the VM,
+firewall and Headscale node with the project and enrollment records.
+
+```bash
+sudo sandbox list
+sudo sandbox status playground
+```
+
+Status shows the last recorded lifecycle state, live server state, firewall
+attachment and Headscale membership. It does not test SSH or application
+health. An ownership mismatch stops the command. Inspect incomplete
+enrollments manually using their job labels and recorded IDs.
+
+**Deletion permanently removes the VM and its local disk data.** Back up
+any work you need first. In a second shell follow the services.
+
+```bash
+sudo journalctl -f -u image-publish.service -u headscale.service
+```
+
+Only when you intend to delete that project, run the following command
+and type the exact confirmation including the displayed server ID.
+
+```bash
+sudo sandbox destroy playground && sudo sandbox list && sudo headscale nodes list
+```
+
+The controller verifies the target again, records the pending removal
+under `/var/lib/sandbox-lifecycle` and revokes the matching Headscale node.
+The publisher verifies the cloud resources independently before removing
+the VM and its dedicated firewall. The controller checks that all three
+are gone before releasing the name. The base snapshot and historical job
+records remain. Preserve lifecycle records alongside the publisher and
+enrollment records when backing up the controller.
+
+If interrupted, check status and the service logs. A project marked
+`destroying` can still incur charges. After reviewing the IDs, rerun
+destroy for the same project to finish removing verified resources.
+Changed identities, shared firewalls and additional attachments require
+manual inspection.
 
 ## Provider references
 

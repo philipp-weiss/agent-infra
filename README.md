@@ -52,7 +52,9 @@ It does not query Hetzner, reserve names or create resources.
 From an existing controller admin shell, `sudo sandbox list` shows project
 records. See [project creation](docs/sandbox-provisioning.md#create-one-project)
 before using `sudo sandbox create NAME --from JOB`. This retains a billable
-VM. SSH access and automated destruction are still pending.
+VM. Use `sudo sandbox status NAME` to check live ownership and connectivity
+to Headscale. See [project removal](docs/sandbox-provisioning.md#inspect-and-remove-a-project)
+before using `sudo sandbox destroy NAME`. SSH access is still pending.
 
 ### Controller provisioning preview
 
