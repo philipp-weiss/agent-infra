@@ -199,8 +199,10 @@ No SSH or Headscale login is enabled by this test.
 
 Before deployment verify that the controller's public and management
 interfaces are distinct from the reserved private interface below. Deploy
-the controller and publish a fresh candidate from the same commit. Use
-the publication job ID in `job`. From the controller admin shell run
+the controller and use the candidate publication job ID in `job`. For an
+earlier revision the controller first rebuilds locally and requires the
+same raw size and both SHA-256 digests (QCOW2 and raw). Publish a new
+candidate if the image changed. From the controller admin shell run
 
 ```bash
 sudo sandbox-image --test-enrollment "$job"

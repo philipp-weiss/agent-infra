@@ -43,7 +43,7 @@ class Gate(unittest.TestCase):
     def verify(self, req):
         g.verify(req, 1, lambda kind, ref: self.items[kind, ref], self.route, self.mac)
 
-    def run_command(self, cmd, check):
+    def run_command(self, cmd, check, **kwargs):
         if cmd[0] == "systemctl":
             self.assertTrue(self.active)
             pending = json.loads((self.root / "pending.json").read_text())
@@ -58,6 +58,26 @@ class Gate(unittest.TestCase):
             if "-C" in cmd:
                 return Mock(returncode=int(not self.active))
             self.active = "-I" in cmd
+
+    def test_stop_without_credentials(self):
+        marker = self.root / "firewall.json"
+        marker.write_text(json.dumps(self.req | dict(expires=100)))
+        self.active = True
+        with patch.dict(os.environ, {}, clear=True), patch.object(
+                g.subprocess, "run", side_effect=self.run_command) as run:
+            g.main("close", self.root)
+            self.assertFalse(self.active)
+            self.assertFalse(marker.exists())
+            run.reset_mock()
+            g.main("close", self.root)
+            run.assert_not_called()
+
+    def test_firewall_error_keeps_retry_marker(self):
+        marker = self.root / "firewall.json"
+        marker.write_text(json.dumps(self.req))
+        with self.assertRaisesRegex(ValueError, "Firewall check failed"):
+            g.close(self.root, Mock(return_value=Mock(returncode=2, stderr=b"failed")))
+        self.assertTrue(marker.exists())
 
     def test_verified(self):
         g.enroll(self.req, self.root, self.run_command, self.verify)

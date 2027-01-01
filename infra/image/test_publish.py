@@ -177,11 +177,17 @@ class Publication(unittest.TestCase):
 
     def test_trial_requires_current_image(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(p, "INVENTORY", Path(tmp)):
-            data = dict(META, job=JOB, snapshot=6, status="candidate", cleanup="verified")
+            data = dict(META, job=JOB, snapshot=6, status="candidate", cleanup="verified", qcow2_sha256="d"*64)
             (Path(tmp) / (JOB + ".json")).write_text(p.json.dumps(data))
             with self.assertRaisesRegex(RuntimeError, "deployed revision"):
                 p.candidate_meta(JOB, "b"*40, enrollment=True)
             self.assertEqual(p.candidate_meta(JOB, META["revision"], enrollment=True)["snapshot"], 6)
+
+            current = dict(data, revision="b"*40)
+            self.assertEqual(p.candidate_meta(JOB, current["revision"], True, lambda: current)["snapshot"], 6)
+            for field in ("sha256", "qcow2_sha256", "bytes"):
+                with self.assertRaisesRegex(RuntimeError, "Image changed"):
+                    p.candidate_meta(JOB, current["revision"], True, lambda: current | {field: 0})
 
     def test_matching_receipts_required(self):
         request = dict(job="enroll-" + "b"*32, server=5, network=7, firewall=3, snapshot=6, expires=60)

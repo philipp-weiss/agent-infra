@@ -70,6 +70,7 @@ in
     systemd.services.sandbox-gate = lib.mkIf controller {
       description = "Verify the temporary private link and scope sandbox enrollment";
       requires = [ "firewall.service" ];
+      wants = [ "network-online.target" ];
       after = [
         "firewall.service"
         "network-online.target"

@@ -1,6 +1,6 @@
 """Publish a single candidate snapshot. No API calls in preview mode."""
 import argparse
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 import fcntl
 import hashlib
 import ipaddress
@@ -495,7 +495,7 @@ def publish_worker(revision, credentials):
         path.write_text(json.dumps(record, indent=2))
 
 
-def candidate_meta(candidate, revision, enrollment=False):
+def candidate_meta(candidate, revision, enrollment=False, build=None):
     require(re.fullmatch(r"img-[0-9a-f]{16}", candidate), "Invalid candidate job")
     data = json.loads((INVENTORY / (candidate + ".json")).read_text())
     require(data["job"] == candidate and data["status"] == "candidate"
@@ -503,7 +503,13 @@ def candidate_meta(candidate, revision, enrollment=False):
             and data["snapshot"] > 0 and re.fullmatch(r"[a-f0-9]{40}", revision),
             "Expected a clean candidate and deployed revision")
     if enrollment:
-        require(data["revision"] == revision, "Publish a candidate from the deployed revision first")
+        if data["revision"] != revision:
+            require(build is not None, "Rebuild from the deployed revision to verify this candidate")
+            current = build()
+            require(current["revision"] == revision and all(
+                current[key] == data[key] for key in ("bytes", "qcow2_sha256", "sha256")),
+                "Image changed. Publish a candidate from the deployed revision first")
+            progress("Candidate matches both current image digests")
         return dict(candidate=candidate, snapshot=data["snapshot"], revision=revision,
                     enrollment="enroll-" + secrets.token_hex(16))
     return dict(candidate=candidate, snapshot=data["snapshot"], revision=revision,
@@ -536,6 +542,26 @@ def approve(meta):
     finally:
         APPROVAL.unlink(missing_ok=True)
         print(f"Check {INVENTORY}/{job}.json and remaining resources tagged import-job={job}")
+
+
+@contextmanager
+def verified_build(revision):
+    if WORK.exists():
+        shutil.rmtree(WORK)
+    progress("Building and verifying image. Follow image-build.service for details")
+    sp.run(["systemctl", "start", "image-build.service"], check=True)
+    try:
+        meta = json.loads(REPORT.read_text())
+        require(meta["revision"] == revision, "Controller revision changed")
+        yield meta
+    finally:
+        if read("systemctl", "show", "-p", "ActiveState", "--value", "image-publish") in ("inactive", "failed"):
+            shutil.rmtree(WORK)
+
+
+def build_report(revision):
+    with verified_build(revision) as meta:
+        return meta
 
 
 def main():
@@ -593,24 +619,16 @@ def main():
         if args.test_enrollment is not None:
             for name in ("enrollment-tls", "enrollment-inventory"):
                 check_token(TOKEN.parent / name)
-            return approve(candidate_meta(args.test_enrollment, revision, enrollment=True))
+            return approve(candidate_meta(args.test_enrollment, revision, enrollment=True,
+                                          build=lambda: build_report(revision)))
         if args.test is not None:
             return approve(candidate_meta(args.test, revision))
-        if WORK.exists():
-            shutil.rmtree(WORK)
-        progress("Building and verifying image. Follow image-build.service for details")
-        sp.run(["systemctl", "start", "image-build.service"], check=True)
-        try:
-            meta = json.loads(REPORT.read_text())
-            require(meta["revision"] == revision, "Controller revision changed")
+        with verified_build(revision) as meta:
             print(json.dumps(meta, indent=2))
             if args.apply:
                 approve(meta)
             else:
                 print("Preview only. No provider calls.")
-        finally:
-            if read("systemctl", "show", "-p", "ActiveState", "--value", "image-publish") in ("inactive", "failed"):
-                shutil.rmtree(WORK)
 
 
 if __name__ == "__main__":

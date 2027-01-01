@@ -95,10 +95,25 @@ def rule(req, operation):
             "-m", "comment", "--comment", req["job"], "-j", "ACCEPT"]
 
 
-def close(req, run):
-    if run(rule(req, "-C"), check=False).returncode == 0:
+def close(directory, run):
+    # ExecStopPost may have no credentials. Keep only the public request
+    # until deletion has been verified, including on interrupted starts.
+    marker = directory / "firewall.json"
+    try:
+        req = json.loads(marker.read_text())
+    except FileNotFoundError:
+        return
+    check_request(req, expired_ok=True)
+
+    def present():
+        result = run(rule(req, "-C"), check=False, stderr=subprocess.PIPE)
+        require(result.returncode in (0, 1), f"Firewall check failed: {result.stderr!r}")
+        return result.returncode == 0
+
+    if present():
         run(rule(req, "-D"), check=True)
-    require(run(rule(req, "-C"), check=False).returncode == 1, "Cannot verify firewall cleanup")
+        require(not present(), "Cannot verify firewall cleanup")
+    marker.unlink()
 
 
 def enroll(req, directory, run=subprocess.run, verify_link=inspect):
@@ -113,22 +128,28 @@ def enroll(req, directory, run=subprocess.run, verify_link=inspect):
         json.dump(job, stream)
     try:
         check_request(req)
+        temp = directory / "firewall.tmp"
+        temp.write_text(json.dumps(req))
+        temp.replace(directory / "firewall.json")
         run(rule(req, "-I"), check=True)
         run(["systemctl", "start", "sandbox-bootstrap.service"], check=True)
     finally:
         pending.unlink(missing_ok=True)
-        close(req, run)
+        close(directory, run)
     verify_link(req)
     check_request(req)
     with verified.open("x") as stream:
         json.dump(req, stream)
 
 
-if __name__ == "__main__":
-    request = json.loads((Path(os.environ["CREDENTIALS_DIRECTORY"]) / "request").read_text())
-    # Stop hooks may run after expiration. Only the original timestamp identifies the rule.
-    if sys.argv[1] == "close":
-        check_request(request, expired_ok=True)
-        close(request, subprocess.run)
+def main(action, directory):
+    if action == "close":
+        close(directory, subprocess.run)
     else:
-        enroll(request, Path(os.environ["RUNTIME_DIRECTORY"]))
+        require(action == "enroll", "Unknown gate action")
+        request = json.loads((Path(os.environ["CREDENTIALS_DIRECTORY"]) / "request").read_text())
+        enroll(request, directory)
+
+
+if __name__ == "__main__":
+    main(sys.argv[1], Path("/run/sandbox-bootstrap"))
