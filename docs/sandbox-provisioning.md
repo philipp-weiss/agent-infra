@@ -1,6 +1,6 @@
 # Sandbox provisioning design
 
-Image publication runs on `control-01`. The live path awaits a cloud trial. Project creation below is still a proposal. The controller coordinates
+Image publication runs on `control-01`. Publication has passed a cloud trial. Clone validation awaits its first live run. Project creation below is still a proposal. The controller coordinates
 jobs and WSL authorizes them with the YubiKey. No personal SSH agent,
 Hetzner token or Headscale admin credential enters a sandbox.
 
@@ -136,6 +136,32 @@ The image and sandbox profile share label-based mounts, GRUB settings and
 root expansion through [sandbox-platform.nix](../modules/sandbox-platform.nix).
 Disko remains available for controller installation only. Never repartition
 a sandbox clone.
+
+### Validate a candidate
+
+On the deployed controller, use the original publication job ID in `job`.
+The command checks the local record and provider snapshot label. It does
+not rebuild, republish or delete the snapshot.
+
+```bash
+sudo sandbox-image --test "$job"
+```
+
+Typing `test` approves creation and deletion of two billable CX23 clones
+in sequence. Record the new test job ID. Follow progress with
+`sudo journalctl -fu image-publish.service`. Each clone gets the same
+controller-only IPv4 SSH firewall rule as the publisher. After 90 seconds
+the controller expects TCP 22 to refuse or time out, requests a graceful
+shutdown and boots Rescue with a temporary key. Rescue mounts the root
+filesystem read-only and checks filesystem growth, executable paths for
+Herdr and Pi, and first-boot age and SSH public keys. The controller
+compares the two pairs of fingerprints and audits cleanup after each clone.
+
+A pass gives evidence of first boot. It does not check all systemd units,
+run the tools or prove SSH isolation from every network. The test job
+record is separate from the candidate. After an interruption or failure,
+run `sudo sandbox-image --audit "$test_job"` with the new ID and review
+any remaining resources before retrying.
 
 ## Create one project
 

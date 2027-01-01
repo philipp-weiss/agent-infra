@@ -40,7 +40,7 @@ class Publication(unittest.TestCase):
             return self.leftovers.get(kind, [])
         if cmd == "enable-rescue":
             self.builder["rescue_enabled"] = True
-        if cmd in ("poweron", "poweroff"):
+        if cmd in ("poweron", "poweroff", "shutdown"):
             self.builder["status"] = "running" if cmd == "poweron" else "off"
         if kind == "image" and cmd == "list":
             return [dict(id=6, status="available", architecture="x86", created_from={"id": 5})]
@@ -55,6 +55,56 @@ class Publication(unittest.TestCase):
             raw = Path(tmp) / "raw"
             raw.write_bytes(b"test")
             p.publish(self.cloud, raw, META, JOB, self.record)
+
+    def run_clone(self, reply, reachable=False):
+        self.builder["image"] = {"id": 6}
+        proc = Mock()
+        proc.stdin = io.BytesIO()
+        proc.wait.return_value = 0
+        lines = ["ssh-ed25519 AAAA image-import", "ready", reply]
+        with patch.object(p, "relay", return_value=proc) as relay, \
+                patch.object(p, "line", side_effect=lines), patch.object(p, "read", return_value="1"), \
+                patch.object(p.time, "sleep"), patch.object(p.socket, "create_connection",
+                    side_effect=None if reachable else TimeoutError):
+            result = p.publish(self.cloud, None, dict(META, snapshot=6), JOB, self.record, inspect=True)
+            relay.assert_called_once_with("inspect-rescue.sh")
+            return result
+
+    def test_inspection(self):
+        result = self.run_clone("inspected 5 100 " + "a"*64 + " " + "b"*64)
+        self.assertEqual(result["root_bytes"], 100)
+        self.assertIn(("server", "shutdown", 5), self.events)
+        self.assertNotIn("create-image", [e[1] for e in self.events])
+        self.assertEqual(self.record["cleanup"], "verified")
+
+    def test_failed_inspection_cleans_up(self):
+        with self.assertRaisesRegex(RuntimeError, "inspection failed"):
+            self.run_clone("invalid")
+        self.assertIn(("server", "delete", 5), self.events)
+        self.assertEqual(self.record["cleanup"], "verified")
+
+    def test_reachable_clone_rejected(self):
+        with self.assertRaisesRegex(RuntimeError, "SSH reachable"):
+            self.run_clone("", reachable=True)
+        self.assertNotIn("enable-rescue", [e[1] for e in self.events])
+        self.assertEqual(self.record["cleanup"], "verified")
+
+    def test_distinct_identities(self):
+        image = dict(id=6, type="snapshot", status="available", architecture="x86",
+                     labels={"import-job": JOB})
+        for duplicate in ("age", "ssh", None):
+            first = dict(server=5, age="a", ssh="b")
+            second = dict(server=7, age="c", ssh="d")
+            if duplicate:
+                second[duplicate] = first[duplicate]
+            with patch.object(p, "publish", side_effect=[first, second]):
+                args = (Mock(return_value=image), dict(candidate=JOB, snapshot=6), JOB, {})
+                if duplicate:
+                    with self.assertRaisesRegex(RuntimeError, "Duplicate"):
+                        p.validate(*args)
+                else:
+                    p.validate(*args)
+                    self.assertEqual(args[-1]["status"], "passed")
 
     def test_controller_only(self):
         with patch.object(p.socket, "gethostname", return_value="wsl"):

@@ -18,6 +18,7 @@ import stat
 import subprocess as sp
 import sys
 import tempfile
+import time
 
 HERE = Path(__file__).resolve().parent
 TOKEN = Path("/run/agenix/image-publisher-token")
@@ -167,8 +168,8 @@ def line(proc, seconds):
     return reply
 
 
-def relay():
-    writer = shlex.quote((HERE / "write-rescue.sh").read_text())
+def relay(script="write-rescue.sh"):
+    writer = shlex.quote((HERE / script).read_text())
     return sp.Popen(["bash", HERE / "relay.sh", writer], stdin=sp.PIPE, stdout=sp.PIPE)
 
 
@@ -179,7 +180,7 @@ def close_relay(proc):
     proc.wait(timeout=15)
 
 
-def transfer(proc, raw, meta, builder, job, source, destination, verify):
+def connect_rescue(proc, meta, builder, job, source, destination, verify):
     progress(f"Waiting for Rescue SSH on builder {builder} from controller IPv4 only")
     proc.stdin.write(f"{builder} {job} {meta['bytes']} {meta['sha256']} {source} {destination}\n".encode())
     proc.stdin.flush()
@@ -187,6 +188,10 @@ def transfer(proc, raw, meta, builder, job, source, destination, verify):
     require(verify() == destination, "Builder address changed")
     proc.stdin.write(f"send {job}\n".encode())
     proc.stdin.flush()
+
+
+def transfer(proc, raw, meta, builder, job, source, destination, verify):
+    connect_rescue(proc, meta, builder, job, source, destination, verify)
     progress("Rescue host key pinned for this transfer. Sending disk image")
     sent = 0
     with raw.open("rb") as f:
@@ -202,7 +207,46 @@ def transfer(proc, raw, meta, builder, job, source, destination, verify):
     require(proc.wait(timeout=30) == 0, "Transfer failed")
 
 
-def publish(call, raw, meta, job, record):
+def boot_test(call, vm, job, destination):
+    progress(f"Booting clone {vm}. Waiting 90 seconds for first boot")
+    call("server", "poweron", vm)
+    time.sleep(90)
+    server = owned(call, "server", vm, job)
+    require(server["status"] == "running" and ipv4(server) == destination
+            and not server["rescue_enabled"], "Unexpected clone state")
+    # The firewall permits this controller, so a listener would be reachable.
+    try:
+        connection = socket.create_connection((destination, 22), timeout=5)
+    except (ConnectionRefusedError, TimeoutError):
+        pass
+    else:
+        connection.close()
+        raise RuntimeError("Clone SSH reachable before Rescue")
+    progress("SSH probe blocked. Requesting graceful shutdown for disk inspection")
+    call("server", "shutdown", vm)
+    for _ in range(30):
+        if owned(call, "server", vm, job)["status"] == "off":
+            return
+        time.sleep(2)
+    raise RuntimeError("Clone did not shut down")
+
+
+def validate(call, meta, job, record):
+    image = describe(call, "image", meta["snapshot"])
+    require(image["id"] == meta["snapshot"] and image["type"] == "snapshot"
+            and image["labels"].get("import-job") == meta["candidate"]
+            and image["status"] == "available" and image["architecture"] == "x86",
+            "Candidate snapshot mismatch")
+    results = record["clones"] = []
+    for _ in range(2):
+        results.append(publish(call, None, meta, job, record, inspect=True))
+    for field in ("server", "age", "ssh"):
+        require(results[0][field] != results[1][field], f"Duplicate clone {field}")
+    record["status"] = "passed"
+    progress("Both clones passed with distinct identities")
+
+
+def publish(call, raw, meta, job, record, *, inspect=False):
     label = "import-job=" + job
     ctrl = describe(call, "server", "control-01")
     require(ctrl["name"] == "control-01" and ctrl["status"] == "running"
@@ -223,7 +267,7 @@ def publish(call, raw, meta, job, record):
             print(f"Temporary {kind} {ref}", flush=True)
             return ref
 
-        proc = relay()
+        proc = relay("inspect-rescue.sh") if inspect else relay()
         stack.callback(close_relay, proc)
         key = line(proc, 180)
         require(re.fullmatch(r"ssh-ed25519 [A-Za-z0-9+/=]+ image-import", key),
@@ -232,9 +276,17 @@ def publish(call, raw, meta, job, record):
         fw = create("firewall")
         call("firewall", "add-rule", "--direction", "in", "--protocol", "tcp",
              "--port", "22", "--source-ips", source + "/32", fw)
-        vm = create("server", "--type", "cx23", "--location", "fsn1", "--image", "debian-13",
+        vm = create("server", "--type", "cx23", "--location", "fsn1", "--image",
+                    meta["snapshot"] if inspect else "debian-13",
                     "--ssh-key", ssh, "--firewall", fw, "--start-after-create=false")
         destination = check_link(call, cid, vm, fw, job, source, "off")
+        if inspect:
+            server = owned(call, "server", vm, job)
+            require(server["image"]["id"] == meta["snapshot"] and not server["rescue_enabled"],
+                    "Wrong clone image or boot mode")
+            boot_test(call, vm, job, destination)
+            require(check_link(call, cid, vm, fw, job, source, "off") == destination,
+                    "Clone address changed")
         call("server", "enable-rescue", "--ssh-key", ssh, vm)
         require(owned(call, "server", vm, job)["rescue_enabled"], "Rescue not armed")
         call("server", "poweron", vm)
@@ -243,6 +295,17 @@ def publish(call, raw, meta, job, record):
             return check_link(call, cid, vm, fw, job, source, "running")
 
         require(verify() == destination, "Builder address changed")
+        if inspect:
+            connect_rescue(proc, meta, vm, job, source, destination, verify)
+            proc.stdin.close()
+            result = line(proc, 120)
+            require(proc.wait(timeout=30) == 0 and re.fullmatch(
+                rf"inspected {vm} [0-9]+ [0-9a-f]{{64}} [0-9a-f]{{64}}", result),
+                "Clone inspection failed")
+            _, _, size, age, ssh = result.split()
+            require(int(size) > meta["bytes"], "Root filesystem did not grow")
+            progress(f"Clone {vm} root {size} bytes, Herdr and Pi present")
+            return dict(server=vm, root_bytes=int(size), age=age, ssh=ssh)
         transfer(proc, raw, meta, vm, job, source, destination, verify)
         progress("Disk readback verified. Powering off for snapshot")
         owned(call, "server", vm, job)
@@ -272,8 +335,9 @@ def publish_worker(revision, credentials):
     require(re.fullmatch(r"img-[0-9a-f]{16}", job) and meta["revision"] == revision,
             "Approval does not match deployed revision")
     raw = WORK / "sandbox.raw"
-    require(raw.stat().st_size == meta["bytes"] and checksum(raw) == meta["sha256"],
-            "Approved image changed")
+    if "candidate" not in meta:
+        require(raw.stat().st_size == meta["bytes"] and checksum(raw) == meta["sha256"],
+                "Approved image changed")
     path = INVENTORY / (job + ".json")
     record = dict(meta, job=job, status="incomplete")
     with path.open("x") as f:
@@ -282,20 +346,41 @@ def publish_worker(revision, credentials):
     require(token and not re.search(r"\s", token), "Invalid API token")
     try:
         with tempfile.TemporaryDirectory() as tmp:
-            publish(cloud_cli(token, Path(tmp) / "cli.toml"), raw, meta, job, record)
+            call = cloud_cli(token, Path(tmp) / "cli.toml")
+            if "candidate" in meta:
+                validate(call, meta, job, record)
+            else:
+                publish(call, raw, meta, job, record)
     finally:
         path.write_text(json.dumps(record, indent=2))
 
 
+def candidate_meta(candidate, revision):
+    require(re.fullmatch(r"img-[0-9a-f]{16}", candidate), "Invalid candidate job")
+    data = json.loads((INVENTORY / (candidate + ".json")).read_text())
+    require(data["job"] == candidate and data["status"] == "candidate"
+            and data["cleanup"] == "verified" and type(data["snapshot"]) is int
+            and data["snapshot"] > 0 and re.fullmatch(r"[a-f0-9]{40}", revision),
+            "Expected a clean candidate and deployed revision")
+    return dict(candidate=candidate, snapshot=data["snapshot"], revision=revision,
+                bytes=data["bytes"], sha256=data["sha256"])
+
+
 def approve(meta):
     job = "img-" + secrets.token_hex(8)
-    print(f"{job}: allow SSH only from control-01 public IPv4, create and delete a CX23 "
-          "in fsn1, retain a billable candidate snapshot.")
-    require(input("Type publish to continue: ") == "publish", "Cancelled")
+    if "candidate" in meta:
+        action = "test"
+        print(f"{job}: create and delete two billable CX23 clones of snapshot "
+              f"{meta['snapshot']} in fsn1, SSH allowed only from control-01 IPv4.")
+    else:
+        action = "publish"
+        print(f"{job}: allow SSH only from control-01 public IPv4, create and delete a CX23 "
+              "in fsn1, retain a billable candidate snapshot.")
+    require(input(f"Type {action} to continue: ") == action, "Cancelled")
     with APPROVAL.open("x") as f:
         json.dump(dict(job=job, meta=meta), f)
     try:
-        progress("Publishing. Follow with sudo journalctl -fu image-publish.service")
+        progress("Follow with sudo journalctl -fu image-publish.service")
         sp.run(["systemctl", "start", "image-publish.service"], check=True)
     finally:
         APPROVAL.unlink(missing_ok=True)
@@ -306,6 +391,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--apply", action="store_true", help="create billable cloud resources")
+    mode.add_argument("--test", metavar="JOB", help="validate a candidate using two billable clones")
     mode.add_argument("--audit", metavar="JOB", help="list temporary resources for a job")
     mode.add_argument("--audit-worker", help=argparse.SUPPRESS)
     mode.add_argument("--check", action="store_true", help="show local capacity and token readiness")
@@ -343,7 +429,7 @@ def main():
             check_token(TOKEN)
         print(json.dumps(dict(**capacity(), revision=revision, credential=TOKEN.exists()), indent=2))
         return
-    if args.apply:
+    if args.apply or args.test is not None:
         require(TOKEN.exists(), "Provision image-publisher-token via agenix-rekey first")
         check_token(TOKEN)
         require(sys.stdin.isatty(), "Publication requires an interactive terminal")
@@ -352,6 +438,8 @@ def main():
         for unit in ("image-build", "image-publish"):
             state = read("systemctl", "show", "-p", "ActiveState", "--value", unit)
             require(state in ("inactive", "failed"), f"{unit} is busy")
+        if args.test is not None:
+            return approve(candidate_meta(args.test, revision))
         if WORK.exists():
             shutil.rmtree(WORK)
         progress("Building and verifying image. Follow image-build.service for details")
