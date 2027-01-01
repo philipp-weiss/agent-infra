@@ -1,3 +1,14 @@
+Host control-approval
+    HostName 10.77.0.1
+    HostKeyAlias control-01
+    User sandbox-approve
+    RequestTTY no
+    IdentityFile ~/.ssh/id_control_approval_mldsa44
+    IdentityFile ~/.ssh/id_control_approval
+    ControlMaster auto
+    ControlPersist 10m
+    ControlPath ~/.ssh/agent-approval/%C
+
 Host control-preview
     HostName 10.77.0.1
     HostKeyAlias control-01

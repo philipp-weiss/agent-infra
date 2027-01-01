@@ -229,17 +229,22 @@
                 ${
                   self.nixosConfigurations.control-01.config.environment.etc."ssh/sshd_config".source
                 } > sshd_config
-              for user in admin image-preview; do
+              for user in admin image-preview sandbox-approve; do
                 ${pkgs.openssh}/bin/sshd -T -f "$PWD/sshd_config" -C "user=$user,addr=10.77.0.2" > "$user"
                 grep -Fx 'AuthenticationMethods publickey,publickey' "$user"
               done
+              grep -Fx 'ForceCommand ${pkgs.socat}/bin/socat STDIO UNIX-CONNECT:/run/sandbox-enrollment/approval.sock' sandbox-approve
+              grep -Fx 'PermitTTY no' sandbox-approve
+              grep -Fx 'PermitUserRC no' sandbox-approve
+              grep -Fx 'DisableForwarding yes' sandbox-approve
+              grep -Fx 'MaxSessions 1' sandbox-approve
               grep -Fx 'ForceCommand none' admin
               grep -Fx 'PermitTTY yes' admin
               grep -Fx 'ForceCommand /run/wrappers/bin/sudo -n ${publisher}/bin/sandbox-image --preview' image-preview
               grep -Fx 'PermitTTY no' image-preview
               grep -Fx 'DisableForwarding yes' image-preview
               python3 -B ${./infra/image}/test_publish.py
-              shellcheck ${./scripts/prepare-headscale} ${./scripts/control-token} ${./scripts/sandbox-image} ${./infra/image}/*.sh
+              shellcheck ${./agent-ssh} ${./scripts/approval-keys} ${./scripts/approve} ${./scripts/test-ssh} ${./scripts/prepare-headscale} ${./scripts/control-token} ${./scripts/sandbox-image} ${./infra/image}/*.sh
               bash ${./infra/image}/test-writer.sh ${./infra/image}/write-rescue.sh
               touch "$out"
             '';
@@ -433,10 +438,20 @@
           ) control.security.sudo.extraRules;
           assert control.services.openssh.enable && !control.services.openssh.openFirewall;
           assert
-            control.services.openssh.settings.AllowUsers == [
-              "admin@10.77.0.2"
-              "image-preview@10.77.0.2"
-            ];
+            control.services.openssh.settings.AllowUsers == (
+              [
+                "admin@10.77.0.2"
+                "image-preview@10.77.0.2"
+              ]
+              ++ nixpkgs.lib.optional (
+                control.users.users.sandbox-approve.openssh.authorizedKeys.keys != [ ]
+              ) "sandbox-approve@10.77.0.2"
+            );
+          assert control.users.users.sandbox-approve.extraGroups == [ ];
+          assert
+            !(builtins.any (
+              rule: builtins.elem "sandbox-approve" (rule.users or [ ])
+            ) control.security.sudo.extraRules);
           assert control.systemd.services.image-build.serviceConfig.User == "image-build";
           assert !(control.systemd.services.image-build.serviceConfig ? LoadCredential);
           assert control.systemd.services.image-publish.serviceConfig.User == "image-publish";

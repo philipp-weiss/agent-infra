@@ -16,6 +16,7 @@ import shutil
 import socket
 import ssl
 import stat
+import struct
 import subprocess as sp
 import sys
 import tempfile
@@ -331,7 +332,9 @@ def trial(call, meta, job, record):
         call("server", "poweron", vm)
         record["trial"] = dict(server=vm, network=net, firewall=fw)
         progress(f"Waiting for private enrollment {meta['enrollment']}")
-        if meta.get("test_preauth"):
+        if meta.get("split_approval"):
+            request_gate(record["trial"], timeout=900)
+        elif meta.get("test_preauth"):
             request_gate(record["trial"], timeout=750)
         else:
             request_gate(record["trial"])
@@ -350,6 +353,30 @@ def verify_receipts(request, state=Path("/var/lib")):
             receipt["keys"]["ssh"].startswith("ssh-mldsa44-ed25519 "), "Missing public identities")
 
 
+def pending_approval(request):
+    # The admin owns this directory. The SSH role can only connect to this socket.
+    uid = pwd.getpwnam("sandbox-approve").pw_uid
+    path = TRIAL / "approval.sock"
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+            listener.bind(str(path))
+            os.chown(path, uid, -1)
+            listener.listen(1)
+            listener.settimeout(120)
+            progress(f"Server {request['server']} snapshot {request['snapshot']}. "
+                     "Run ./scripts/approve in WSL within 120 seconds.")
+            conn, _ = listener.accept()
+            with conn:
+                _, peer, _ = struct.unpack("3i", conn.getsockopt(socket.SOL_SOCKET,
+                                                                socket.SO_PEERCRED, 12))
+                require(peer == uid, "Wrong approval account")
+                path.unlink()
+                sp.run(["/run/current-system/sw/bin/sandbox-preauth", request["job"]],
+                       stdin=conn, stdout=conn, check=True, timeout=390)
+    finally:
+        path.unlink(missing_ok=True)
+
+
 def run_gate(meta, ids):
     require(set(ids) == {"server", "network", "firewall"} and
             all(type(value) is int and value > 0 for value in ids.values()), "Invalid trial IDs")
@@ -360,7 +387,9 @@ def run_gate(meta, ids):
     try:
         sp.run(["systemctl", "start", "sandbox-gate.service"], check=True, timeout=345)
         verify_receipts(request)
-        if meta.get("test_preauth"):
+        if meta.get("split_approval"):
+            pending_approval(request)
+        elif meta.get("test_preauth"):
             sp.run(["/run/current-system/sw/bin/sandbox-preauth", request["job"]],
                    check=True, timeout=390)
     finally:
@@ -524,7 +553,11 @@ def candidate_meta(candidate, revision, enrollment=False, build=None):
 
 def approve(meta):
     job = "img-" + secrets.token_hex(8)
-    if meta.get("test_preauth"):
+    if meta.get("split_approval"):
+        action = "approval-test"
+        print(f"{job}: attach a temporary private network, create and delete one billable CX23 "
+              f"from snapshot {meta['snapshot']}, test approval from WSL and expire the key.")
+    elif meta.get("test_preauth"):
         action = "preauth-test"
         progress(f"{job}: private network, one disposable billable CX23, snapshot {meta['snapshot']}.")
     elif "enrollment" in meta:
@@ -580,6 +613,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--apply", action="store_true", help="create billable cloud resources")
+    mode.add_argument("--test-approval", metavar="JOB", help="admin trial with separate WSL approval")
     mode.add_argument("--test-preauth", metavar="JOB", help="WSL-only disposable authorization trial")
     mode.add_argument("--test-enrollment", metavar="JOB", help="test private enrollment on one billable clone")
     mode.add_argument("--test", metavar="JOB", help="validate a candidate using two billable clones")
@@ -620,6 +654,11 @@ def main():
             check_token(TOKEN)
         print(json.dumps(dict(**capacity(), revision=revision, credential=TOKEN.exists()), indent=2))
         return
+    if args.test_approval is not None:
+        authorized = Path("/etc/ssh/authorized_keys.d/sandbox-approve")
+        require(authorized.is_file() and len(authorized.read_text().strip().splitlines()) >= 2,
+                "Deploy dedicated approval keys before starting a trial")
+        args.test_enrollment = args.test_approval
     if args.test_preauth is not None:
         require(not sys.stdin.isatty() and not sys.stdout.isatty(), "Use ./scripts/prepare-headscale in WSL")
         args.test_enrollment = args.test_preauth
@@ -637,6 +676,8 @@ def main():
                 check_token(TOKEN.parent / name)
             meta = candidate_meta(args.test_enrollment, revision, enrollment=True,
                                   build=lambda: build_report(revision))
+            if args.test_approval is not None:
+                meta["split_approval"] = True
             if args.test_preauth is not None:
                 meta["test_preauth"] = True
             return approve(meta)

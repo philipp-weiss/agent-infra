@@ -154,6 +154,44 @@ class Publication(unittest.TestCase):
         self.assertNotIn(("server", "poweron", 5), self.events)
         self.assertEqual(self.record["cleanup"], "verified")
 
+    def test_split_approval_socket(self):
+        import socket
+        import time
+
+        def connect(path):
+            with socket.socket(socket.AF_UNIX) as client:
+                client.settimeout(4)
+                for _ in range(100):
+                    try:
+                        client.connect(str(path))
+                        break
+                    except (FileNotFoundError, ConnectionRefusedError):
+                        time.sleep(0.01)
+                client.sendall(b"proof")
+                return client.recv(32)
+
+        def issuer(command, stdin, stdout, check, timeout):
+            self.assertEqual(command, ["/run/current-system/sw/bin/sandbox-preauth", "enroll-test"])
+            self.assertEqual(stdin.recv(5), b"proof")
+            stdout.sendall(b"accepted")
+
+        with tempfile.TemporaryDirectory() as tmp, ThreadPoolExecutor(1) as pool, \
+                patch.object(p, "TRIAL", Path(tmp)), \
+                patch.object(p.pwd, "getpwnam", return_value=Mock(pw_uid=p.os.getuid())), \
+                patch.object(p.sp, "run", side_effect=issuer) as run:
+            path = p.TRIAL / "approval.sock"
+            req = dict(job="enroll-test", server=4, snapshot=5)
+            client = pool.submit(connect, path)
+            p.pending_approval(req)
+            self.assertEqual(client.result(timeout=5), b"accepted")
+            self.assertFalse(path.exists())
+            with patch.object(p.struct, "unpack", return_value=(1, p.os.getuid()+1, 1)):
+                pool.submit(connect, path)
+                with self.assertRaisesRegex(RuntimeError, "Wrong approval account"):
+                    p.pending_approval(req)
+            self.assertFalse(path.exists())
+            run.assert_called_once()
+
     def test_trial_socket(self):
         ids = dict(server=5, network=7, firewall=3)
         meta = dict(snapshot=6, enrollment="enroll-" + "b"*32)

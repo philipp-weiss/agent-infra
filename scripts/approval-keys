@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# Register only the public halves of this role's two dedicated credentials.
+set -euo pipefail
+umask 077
+cd "$(dirname "$0")/.."
+prefix="$HOME/.ssh/id_control_approval"
+host=hosts/control-01
+for path in "$host/approval.pub" "$host/approval-pq.pub"; do
+  [[ ! -e $path && ! -L $path ]] || { echo "Refusing to overwrite $path" >&2; exit 1; }
+done
+mkdir -p "$HOME/.ssh"
+if [[ ! -e $prefix && ! -e $prefix.pub ]]; then
+  ssh-keygen -t ed25519-sk -O verify-required -O application=ssh:agent-infra-approval -C '' -f "$prefix"
+fi
+if [[ ! -e ${prefix}_mldsa44 && ! -e ${prefix}_mldsa44.pub ]]; then
+  echo "Use a passphrase for the hybrid approval key."
+  ssh-keygen -t mldsa44-ed25519 -C '' -f "${prefix}_mldsa44"
+fi
+export_public() {
+  local key=$1 type=$2 target=$3
+  [[ -f $key && -f $key.pub ]]
+  ssh-keygen -lf "$key.pub"
+  awk -v type="$type" 'NR != 1 || $1 != type || NF < 2 {exit 1} {print $1, $2}' "$key.pub" > "$target"
+}
+tmp=$(mktemp -d)
+trap 'rm -rf -- "$tmp"' EXIT
+export_public "$prefix" sk-ssh-ed25519@openssh.com "$tmp/approval.pub"
+export_public "${prefix}_mldsa44" ssh-mldsa44-ed25519 "$tmp/approval-pq.pub"
+for name in approval approval-pq; do
+  (set -C; cat "$tmp/$name.pub" > "$host/$name.pub")
+done

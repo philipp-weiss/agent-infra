@@ -36,10 +36,17 @@ def send(proc, value):
 
 
 def read(proc):
-    return json.loads(proc.stdout.readline(32768))
+    line = proc.stdout.readline(32768)
+    if not line:
+        if proc.wait(timeout=10) == 255:
+            sys.exit("SSH connection failed. Check the SSH error above. "
+                     "If the YubiKey was not found, check usbipd.exe list in WSL. "
+                     "If a trial job ID appeared, audit that job before retrying.")
+        raise EOFError("Controller closed the approval stream")
+    return json.loads(line)
 
 
-def approve(proc, root):
+def approve(proc, root, split=False):
     packet = read(proc)
     identity = packet["identity"]
     req = identity["request"]
@@ -69,12 +76,23 @@ def approve(proc, root):
     send(proc, "rekeyed")
     gate.require(read(proc) == dict(reply, expired=True) and proc.wait(timeout=180) == 0,
                  "Missing expiration or cleanup acknowledgment")
-    print("Rekey completed, key expired and disposable resources cleaned up. No node registered.")
+    if split:
+        print("Key expired. Check cleanup in the controller terminal.")
+    else:
+        print("Rekey completed, key expired and disposable resources cleaned up. No node registered.")
 
 
 if __name__ == "__main__":
     os.umask(0o077)
     job, = sys.argv[1:]
+    if job == "--pending":
+        gate.require(sys.stdin.isatty(), "Interactive approval required")
+        with sp.Popen(["./agent-ssh", "control-approval"], stdin=sp.PIPE, stdout=sp.PIPE) as proc:
+            try:
+                approve(proc, Path.cwd(), split=True)
+            except Exception as error:
+                sys.exit(f"Approval failed ({type(error).__name__}). Check the pending trial on control-01.")
+        sys.exit(0)
     gate.require(re.fullmatch("img-[0-9a-f]{16}", job) and sys.stdin.isatty(), "Expected an interactive job")
     root = Path.cwd()
     print(f"Test {job} on one billable CX23. Temporarily attach control-01 to the private network.")

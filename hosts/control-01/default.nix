@@ -13,6 +13,12 @@ let
       "preview-pq"
     ]
   );
+  approvalKeys = map (name: lib.trim (builtins.readFile (key name))) (
+    builtins.filter (name: builtins.pathExists (key name)) [
+      "approval"
+      "approval-pq"
+    ]
+  );
   imageService = name: {
     Type = "oneshot";
     User = name;
@@ -41,7 +47,9 @@ in
   imports = [
     ../../modules/hetzner.nix
     (import ../../modules/ssh-policy.nix (
-      [ "admin" ] ++ lib.optional (previewKeys != [ ]) "image-preview"
+      [ "admin" ]
+      ++ lib.optional (previewKeys != [ ]) "image-preview"
+      ++ lib.optional (approvalKeys != [ ]) "sandbox-approve"
     ))
   ];
   age.rekey.hostPubkey = lib.trim (builtins.readFile ./host-age.pub);
@@ -91,8 +99,23 @@ in
     shell = pkgs.bashInteractive;
     openssh.authorizedKeys.keys = previewKeys;
   };
-  services.openssh.settings.AllowUsers = lib.mkAfter [ "image-preview@10.77.0.2" ];
+  users.groups.sandbox-approve = { };
+  users.users.sandbox-approve = {
+    isSystemUser = true;
+    group = "sandbox-approve";
+    shell = pkgs.bashInteractive;
+    openssh.authorizedKeys.keys = approvalKeys;
+  };
+  services.openssh.settings.AllowUsers = lib.mkAfter (
+    [ "image-preview@10.77.0.2" ] ++ lib.optional (approvalKeys != [ ]) "sandbox-approve@10.77.0.2"
+  );
   services.openssh.extraConfig = ''
+    Match User sandbox-approve
+      ForceCommand ${pkgs.socat}/bin/socat STDIO UNIX-CONNECT:/run/sandbox-enrollment/approval.sock
+      PermitTTY no
+      PermitUserRC no
+      DisableForwarding yes
+      MaxSessions 1
     Match User image-preview
       ForceCommand /run/wrappers/bin/sudo -n ${imagePublisher}/bin/sandbox-image --preview
       PermitTTY no

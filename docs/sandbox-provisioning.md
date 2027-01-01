@@ -226,6 +226,50 @@ If interrupted, audit the **new** img- job ID with `sudo sandbox-image
 --audit "$test_job"` and check the controller attachment before retrying.
 A clean audit covers labeled temporary resources only.
 
+## Approve a pending trial from WSL
+
+The optional `sandbox-approve` account can connect only from the management
+workstation. Its SSH command relays one pending approval through a local
+Unix socket. It has no sudo rule, interactive login, forwarding or
+permission to start trials. The admin still starts trials on control-01.
+
+### One-time setup
+
+With the YubiKey attached in WSL run `./scripts/approval-keys`. Choose a
+passphrase for the hybrid key. The helper keeps private keys under
+`~/.ssh` and writes only the two comment-free public keys under
+`hosts/control-01`. Review both before making them visible to the flake.
+
+```bash
+git add -N hosts/control-01/approval.pub hosts/control-01/approval-pq.pub
+./scripts/test-ssh control-approval
+nix flake check
+```
+
+Deploy the reviewed commit before using the approval account. Missing
+keys keep the role out of AllowUsers. A partial pair fails evaluation.
+
+### Trial
+
+1. From WSL, run `./scripts/approve --connect` to authenticate the
+   restricted account before starting the timer. This is optional.
+2. In your existing controller admin session, run
+   `sudo sandbox-image --test-approval "$job"` using the publication ID.
+   Review the snapshot and confirm with `approval-test`. The usual billable
+   disposable clone and temporary private network are created.
+3. When the controller displays the server and snapshot, run
+   `./scripts/approve` in WSL within 120 seconds. Check both numbers
+   against the controller terminal before typing `approve`. Complete the
+   hardware challenge and agenix rekey prompts. The key is expired at
+   the end of the exercise. Verify cleanup in the controller terminal.
+4. Use `./scripts/approve --close` to end connection reuse early.
+
+Only the approval connection persists, for ten idle minutes. A process
+running as your WSL user could reuse that connection to see public job
+details or interrupt the trial. It still needs the hardware challenge
+to authorize issuance. Admin SSH connections remain independent. An
+interrupted or timed-out exchange fails the trial and triggers cleanup.
+
 ## Test Headscale key approval from WSL
 
 After deploying the controller, connect the management WireGuard tunnel

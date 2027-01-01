@@ -73,6 +73,15 @@ class Approval(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Receipts disagree"):
             p.receipts(self.req["job"], self.root)
 
+    def test_ssh_failure_before_challenge(self):
+        proc = Mock(stdout=io.BytesIO())
+        proc.wait.return_value = 255
+        with self.assertRaisesRegex(SystemExit, "SSH connection failed"):
+            approve.read(proc)
+        proc.wait.return_value = 1
+        with self.assertRaises(EOFError):
+            approve.read(proc)
+
     def test_workstation(self):
         identity = dict(request=self.req, keys=self.keys, tag=p.TAG)
         digest = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()

@@ -3,17 +3,35 @@ set -euo pipefail
 
 case "${1:-}" in
   shell)
+    # shellcheck disable=SC2016 # Expand the socket inside the new agent environment.
     exec ssh-agent -t 1h bash -c 'export AGENT_INFRA_SOCKET="$SSH_AUTH_SOCK"; unset SSH_AUTH_SOCK SSH_AGENT_PID; exec bash -i'
     ;;
-  control|control-preview|sandbox-admin|sandbox-dev)
+  control|control-preview|control-approval|sandbox-admin|sandbox-dev)
     target=$1
     shift
     ;;
   *)
-    echo 'Usage: ./agent-ssh shell | {control|control-preview|sandbox-admin|sandbox-dev} [command ...]' >&2
+    echo 'Usage: ./agent-ssh shell | {control|control-preview|control-approval|sandbox-admin|sandbox-dev} [command ...]' >&2
     exit 2
     ;;
 esac
 config="$(dirname "$(realpath "$0")")/client/ssh_config"
 export SSH_AUTH_SOCK="${AGENT_INFRA_SOCKET:-}"
+if [[ $target == control-approval ]]; then
+  socket_dir="$HOME/.ssh/agent-approval"
+  [[ -d $socket_dir ]] || mkdir -m 0700 "$socket_dir"
+  [[ ! -L $socket_dir && -O $socket_dir && $(stat -c %a "$socket_dir") == 700 ]] || {
+    echo "Expected a private approval socket directory." >&2
+    exit 1
+  }
+  case ${1:-} in
+    --close) exec ssh -F "$config" -O exit "$target" ;;
+    --connect)
+      ssh -F "$config" -O check "$target" 2>/dev/null && exit 0
+      exec ssh -F "$config" -fN "$target"
+      ;;
+    "") exec ssh -F "$config" "$target" ;;
+    *) echo "Use control-approval [--connect|--close]" >&2; exit 2 ;;
+  esac
+fi
 exec ssh -F "$config" "$target" "$@"

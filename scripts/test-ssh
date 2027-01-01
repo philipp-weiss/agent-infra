@@ -6,8 +6,9 @@ profile=${1:---offline}
 case "$profile" in
   --offline|sandbox-dev) host=sandbox-01; keys=(dev-pq workstation) ;;
   sandbox-admin) host=sandbox-01; keys=(admin-pq admin) ;;
+  control-approval) host=control-01; keys=(approval-pq approval) ;;
   control) host=control-01; keys=(admin-pq admin) ;;
-  *) echo "Usage: $0 [--offline|sandbox-dev|sandbox-admin|control]" >&2; exit 2 ;;
+  *) echo "Usage: $0 [--offline|sandbox-dev|sandbox-admin|control|control-approval]" >&2; exit 2 ;;
 esac
 umask 077
 tmp=$(mktemp -d "$HOME/.ssh/agent-test.XXXXXXXX")
@@ -25,7 +26,7 @@ HostKey $tmp/host
 ForceCommand echo verified
 PermitTTY no
 CONFIG
-opts=(-T -o "ProxyCommand=$sshd -i -e -f $tmp/config" -o "UserKnownHostsFile=$tmp/known" -o IdentityAgent=none -o AddKeysToAgent=no -l "$(id -un)")
+opts=(-T -S none -o ControlMaster=no -o "ProxyCommand=$sshd -i -e -f $tmp/config" -o "UserKnownHostsFile=$tmp/known" -o IdentityAgent=none -o AddKeysToAgent=no -l "$(id -un)")
 ssh-keygen -q -t mldsa44-ed25519 -N '' -f "$tmp/probe"
 cat "$tmp/probe.pub" "hosts/$host/${keys[1]}.pub" > "$tmp/keys"
 if ssh -v -F /dev/null "${opts[@]}" -o BatchMode=yes -o IdentitiesOnly=yes -i "$tmp/probe" "$host" true > "$tmp/out" 2>"$tmp/log"; then
