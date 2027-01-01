@@ -160,6 +160,24 @@ in
       ];
     }
   ];
+  environment.systemPackages = [
+    (pkgs.writeShellApplication {
+      name = "sandbox-preauth";
+      runtimeInputs = [
+        pkgs.age
+        pkgs.python3
+        pkgs.curl
+        pkgs.iproute2
+        config.networking.firewall.package
+        hs.package
+      ];
+      text = ''
+        unset SSH_AUTH_SOCK
+        export ENROLLMENT_MASTER=${../../secrets/yubikey-recipient.pub}
+        exec python3 -E -s -B ${../../infra/enrollment}/preauth.py "$@"
+      '';
+    })
+  ];
   networking.hostName = "control-01";
   networking.firewall.allowedTCPPorts = [
     80

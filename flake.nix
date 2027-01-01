@@ -239,7 +239,7 @@
               grep -Fx 'PermitTTY no' image-preview
               grep -Fx 'DisableForwarding yes' image-preview
               python3 -B ${./infra/image}/test_publish.py
-              shellcheck ${./scripts/control-token} ${./scripts/sandbox-image} ${./infra/image}/*.sh
+              shellcheck ${./scripts/prepare-headscale} ${./scripts/control-token} ${./scripts/sandbox-image} ${./infra/image}/*.sh
               bash ${./infra/image}/test-writer.sh ${./infra/image}/write-rescue.sh
               touch "$out"
             '';
@@ -332,15 +332,35 @@
           assert host.controlManagement.enable;
           assert hs.enable && hs.address == "127.0.0.1";
           assert !(builtins.elem hs.port host.networking.firewall.allowedTCPPorts);
-          pkgs.runCommand "check-headscale" { nativeBuildInputs = [ hs.package ]; } ''
-            export HOME="$TMPDIR"
-            # Headscale initializes its state even when validating configuration.
-            sed "s|/var/lib/headscale|$TMPDIR|g;s|/run/headscale|$TMPDIR|g" ${hs.configFile} > test.yaml
-            headscale configtest -c test.yaml
-            headscale policy check --force --bypass-grpc-and-access-database-directly \
-              -c test.yaml -f ${hs.settings.policy.path}
-            touch "$out"
-          '';
+          pkgs.runCommand "check-headscale"
+            {
+              nativeBuildInputs = [
+                hs.package
+                pkgs.python3
+              ];
+            }
+            ''
+              export HOME="$TMPDIR"
+              # Headscale initializes its state even when validating configuration.
+              sed "s|/var/lib/headscale|$TMPDIR|g;s|/run/headscale|$TMPDIR|g" ${hs.configFile} > test.yaml
+              headscale configtest -c test.yaml
+              headscale policy check --force --bypass-grpc-and-access-database-directly \
+                -c test.yaml -f ${hs.settings.policy.path}
+              # No external DERP fetch or connection to a deployed Headscale instance.
+              echo '{"regions":{999: {"regionid":999,"regioncode":"local","regionname":"local","nodes":[{"name":"test","hostname":"localhost","regionid":999}]}}}' > derp.yaml
+              sed -i -e "s|paths: \[\]|paths: [$TMPDIR/derp.yaml]|;s|  urls:|  urls: []|;/controlplane.tailscale.com/d;s|auto_update_enabled: true|auto_update_enabled: false|" test.yaml
+              headscale serve -c test.yaml >headscale.log 2>&1 &
+              pid=$!
+              trap 'kill "$pid" 2>/dev/null || true' EXIT
+              for i in {1..100}; do
+                test -S "$TMPDIR/headscale.sock" && break
+                kill -0 "$pid" || exit 1
+                sleep 0.1
+              done
+              test -S "$TMPDIR/headscale.sock"
+              TEST_HEADSCALE_CONFIG="$PWD/test.yaml" python3 -B ${./infra/enrollment}/test_preauth.py
+              touch "$out"
+            '';
 
         ssh =
           let

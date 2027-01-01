@@ -30,8 +30,10 @@ def check_request(req, *, expired_ok=False):
             "Expired or excessive enrollment window")
 
 
-def inventory(kind, resource):
-    token = (Path(os.environ["CREDENTIALS_DIRECTORY"]) / "token").read_text().strip()
+def inventory(kind, resource, token_file=None):
+    if token_file is None:
+        token_file = Path(os.environ["CREDENTIALS_DIRECTORY"]) / "token"
+    token = token_file.read_text().strip()
     require(token and not re.search(r"\s", token), "Invalid inventory token")
     connection = http.client.HTTPSConnection("api.hetzner.cloud", timeout=5)
     try:
@@ -77,13 +79,13 @@ def verify(req, local_id, lookup, route, mac):
     check_request(req)
 
 
-def inspect(req):
+def inspect(req, lookup=inventory):
     local_id = int(subprocess.check_output([
         "curl", "--noproxy", "*", "-fsS", "--max-time", "5",
         "http://169.254.169.254/hetzner/v1/metadata/instance-id"]))
     route, = json.loads(subprocess.check_output(["ip", "-j", "-4", "route", "get", PEER]))
     mac = Path(f"/sys/class/net/{NIC}/address").read_text().strip()
-    verify(req, local_id, inventory, route, mac)
+    verify(req, local_id, lookup, route, mac)
     for binary in ("iptables", "ip6tables"):
         subprocess.run([binary, "-w", "5", "-C", "nixos-fw", "-i", NIC, "-j", "DROP"], check=True)
 

@@ -226,6 +226,37 @@ If interrupted, audit the **new** img- job ID with `sudo sandbox-image
 --audit "$test_job"` and check the controller attachment before retrying.
 A clean audit covers labeled temporary resources only.
 
+## Test Headscale key approval from WSL
+
+After deploying the controller, connect the management WireGuard tunnel
+and run the following in WSL using a **publication** job ID.
+
+```bash
+./scripts/prepare-headscale "$job"
+```
+
+Typing `preauth-test` authorizes one billable private enrollment trial.
+It uses the same snapshot verification and cleanup as the preceding test.
+WSL connects over the pinned admin SSH channel. Keep the terminal open.
+After the private handshake, check the displayed server and snapshot.
+Type `approve` to decrypt a fresh YubiKey challenge bound to the job,
+the public identities and the sandbox tag. Approval has a 100-second
+window. The controller checks the live provider attachments again before
+claiming the job and issuing one single-use, five-minute `tag:sandbox` key.
+
+Only the master-encrypted key travels to WSL. Expect another YubiKey
+prompt as agenix-rekey re-encrypts it to the verified host recipient.
+The temporary flake uses the project lock and contains public data and
+ciphertext only. Nix may retain encrypted inputs until garbage collection.
+WSL checks the output format and discards the test ciphertext. The
+controller expires the key by ID on success or failure. An abrupt kill or
+API failure can leave it valid until the five-minute expiry. Review
+`/var/lib/sandbox-preauth/<enrollment-job>.json` on control-01 for the ID
+when available. Use the same image job audit procedure on interruption.
+
+This exercise does not send the key to the clone or register a node.
+Actual delivery belongs with the signed project configuration.
+
 ## Bootstrap identity exchange
 
 Run `nix build --no-link .#checks.x86_64-linux.enrollment` for the

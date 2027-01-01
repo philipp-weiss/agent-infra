@@ -281,9 +281,9 @@ def wait_private_route(control, network):
     raise RuntimeError("Private NIC not ready. Refusing to attach clone")
 
 
-def request_gate(ids):
+def request_gate(ids, timeout=360):
     with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as conn:
-        conn.settimeout(360)
+        conn.settimeout(timeout)
         conn.connect(str(TRIAL / "gate.sock"))
         conn.sendall(json.dumps(ids).encode())
         require(conn.recv(32) == b"verified", "Enrollment failed. Check sandbox-gate.service")
@@ -331,7 +331,10 @@ def trial(call, meta, job, record):
         call("server", "poweron", vm)
         record["trial"] = dict(server=vm, network=net, firewall=fw)
         progress(f"Waiting for private enrollment {meta['enrollment']}")
-        request_gate(record["trial"])
+        if meta.get("test_preauth"):
+            request_gate(record["trial"], timeout=750)
+        else:
+            request_gate(record["trial"])
     record["status"] = "passed"
     progress("Private enrollment and cleanup passed")
 
@@ -357,6 +360,9 @@ def run_gate(meta, ids):
     try:
         sp.run(["systemctl", "start", "sandbox-gate.service"], check=True, timeout=345)
         verify_receipts(request)
+        if meta.get("test_preauth"):
+            sp.run(["/run/current-system/sw/bin/sandbox-preauth", request["job"]],
+                   check=True, timeout=390)
     finally:
         path.unlink(missing_ok=True)
 
@@ -518,7 +524,10 @@ def candidate_meta(candidate, revision, enrollment=False, build=None):
 
 def approve(meta):
     job = "img-" + secrets.token_hex(8)
-    if "enrollment" in meta:
+    if meta.get("test_preauth"):
+        action = "preauth-test"
+        progress(f"{job}: private network, one disposable billable CX23, snapshot {meta['snapshot']}.")
+    elif "enrollment" in meta:
         action = "enroll-test"
         print(f"{job}: attach control-01 to a temporary network, create and delete one "
               f"billable CX23 in fsn1 from snapshot {meta['snapshot']}, test private identity proof.")
@@ -530,7 +539,10 @@ def approve(meta):
         action = "publish"
         print(f"{job}: allow SSH only from control-01 public IPv4, create and delete a CX23 "
               "in fsn1, retain a billable candidate snapshot.")
-    require(input(f"Type {action} to continue: ") == action, "Cancelled")
+    if meta.get("test_preauth"):
+        require(sys.stdin.readline(32).strip() == action, "Cancelled")
+    else:
+        require(input(f"Type {action} to continue: ") == action, "Cancelled")
     with APPROVAL.open("x") as f:
         json.dump(dict(job=job, meta=meta), f)
     try:
@@ -541,7 +553,7 @@ def approve(meta):
             sp.run(["systemctl", "start", "image-publish.service"], check=True)
     finally:
         APPROVAL.unlink(missing_ok=True)
-        print(f"Check {INVENTORY}/{job}.json and remaining resources tagged import-job={job}")
+        progress(f"Check {INVENTORY}/{job}.json and remaining resources tagged import-job={job}")
 
 
 @contextmanager
@@ -568,6 +580,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--apply", action="store_true", help="create billable cloud resources")
+    mode.add_argument("--test-preauth", metavar="JOB", help="WSL-only disposable authorization trial")
     mode.add_argument("--test-enrollment", metavar="JOB", help="test private enrollment on one billable clone")
     mode.add_argument("--test", metavar="JOB", help="validate a candidate using two billable clones")
     mode.add_argument("--audit", metavar="JOB", help="list temporary resources for a job")
@@ -607,10 +620,13 @@ def main():
             check_token(TOKEN)
         print(json.dumps(dict(**capacity(), revision=revision, credential=TOKEN.exists()), indent=2))
         return
+    if args.test_preauth is not None:
+        require(not sys.stdin.isatty() and not sys.stdout.isatty(), "Use ./scripts/prepare-headscale in WSL")
+        args.test_enrollment = args.test_preauth
     if args.apply or args.test is not None or args.test_enrollment is not None:
         require(TOKEN.exists(), "Provision image-publisher-token via agenix-rekey first")
         check_token(TOKEN)
-        require(sys.stdin.isatty(), "Publication requires an interactive terminal")
+        require(sys.stdin.isatty() or args.test_preauth is not None, "Publication requires an interactive terminal")
     with LOCK.open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         for unit in ("image-build", "image-publish"):
@@ -619,8 +635,11 @@ def main():
         if args.test_enrollment is not None:
             for name in ("enrollment-tls", "enrollment-inventory"):
                 check_token(TOKEN.parent / name)
-            return approve(candidate_meta(args.test_enrollment, revision, enrollment=True,
-                                          build=lambda: build_report(revision)))
+            meta = candidate_meta(args.test_enrollment, revision, enrollment=True,
+                                  build=lambda: build_report(revision))
+            if args.test_preauth is not None:
+                meta["test_preauth"] = True
+            return approve(meta)
         if args.test is not None:
             return approve(candidate_meta(args.test, revision))
         with verified_build(revision) as meta:
