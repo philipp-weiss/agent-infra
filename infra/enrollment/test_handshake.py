@@ -20,14 +20,15 @@ class Enrollment(unittest.TestCase):
                         peer="10.247.93.3", interface="enp7s0")
         self.receipt = self.root / (self.job["job"] + ".json")
 
-    def exchange(self, corrupt=False):
+    def exchange(self, corrupt=False, phase="identity"):
         cert, key = self.root / "cert", self.root / "key"
         ssh, age = self.root / "ssh", self.root / "age"
         h.run("openssl", "req", "-new", "-x509", "-nodes", "-newkey", "ML-DSA-65",
               "-subj", "/CN=localhost", "-addext", "subjectAltName=IP:127.0.0.1",
               "-keyout", key, "-out", cert)
-        h.run("ssh-keygen", "-q", "-t", "mldsa44-ed25519", "-C", "", "-N", "", "-f", ssh)
-        h.run("age-keygen", "-o", age)
+        if not ssh.exists():
+            h.run("ssh-keygen", "-q", "-t", "mldsa44-ed25519", "-C", "", "-N", "", "-f", ssh)
+            h.run("age-keygen", "-o", age)
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         ctx.load_cert_chain(cert, key)
         with socket.socket() as sock, ThreadPoolExecutor(1) as pool:
@@ -38,7 +39,8 @@ class Enrollment(unittest.TestCase):
                 conn, _ = sock.accept()
                 conn.settimeout(5)
                 with ctx.wrap_socket(conn, server_side=True) as tls, tls.makefile("rwb") as stream:
-                    h.collect(stream, self.job, self.job["peer"], self.root)
+                    h.collect(stream, self.job, self.job["peer"], self.root, phase,
+                              "encrypted" if phase == "join" else None)
             future = pool.submit(server)
             original = h.run
             def command(*args, **kwargs):
@@ -47,7 +49,8 @@ class Enrollment(unittest.TestCase):
                 return original(*args, **kwargs)
             with patch.object(h, "run", command):
                 try:
-                    h.connect("127.0.0.1", cert, 42, ssh, age, sock.getsockname()[1])
+                    return h.connect("127.0.0.1", cert, 42, ssh, age, sock.getsockname()[1],
+                                     expected=self.job if phase == "join" else None)
                 finally:
                     future.result(timeout=10)
 
@@ -58,6 +61,28 @@ class Enrollment(unittest.TestCase):
         self.assertEqual(set(data["keys"]), {"ssh", "age"})
         with self.assertRaisesRegex(ValueError, "already recorded"):
             h.collect(None, self.job, self.job["peer"], self.root)
+
+    def test_reconnect(self):
+        self.assertEqual(self.exchange(phase="prove"), self.job)
+        result = dict(node_key="nodekey:" + "a"*64, ips=["100.64.0.3"])
+        with patch.dict(h.os.environ, RUNTIME_DIRECTORY=str(self.root)), patch.object(
+                h, "register", return_value=(result, None)) as register:
+            self.exchange(phase="join")
+            register.assert_called_once_with(self.job, "encrypted", self.root / "age", self.root)
+        self.assertEqual(json.loads(self.receipt.with_suffix(".joined").read_text()), result)
+
+    def test_changed_identity(self):
+        self.exchange(phase="prove")
+        first = json.loads(self.receipt.read_text())
+        first["keys"]["ssh"] = "different"
+        self.receipt.write_text(json.dumps(first))
+        with self.assertRaisesRegex(ValueError, "identities changed"):
+            self.exchange(phase="join")
+
+    def test_changed_job(self):
+        with patch.object(h, "receive", return_value=self.job), self.assertRaisesRegex(
+                ValueError, "job changed"):
+            h.prove(None, 42, expected=self.job | dict(expires=0))
 
     def test_wrong_signature(self):
         with self.assertRaises(h.subprocess.CalledProcessError) as err:

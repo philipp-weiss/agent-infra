@@ -16,7 +16,6 @@ import shutil
 import socket
 import ssl
 import stat
-import struct
 import subprocess as sp
 import sys
 import tempfile
@@ -332,9 +331,7 @@ def trial(call, meta, job, record):
         call("server", "poweron", vm)
         record["trial"] = dict(server=vm, network=net, firewall=fw)
         progress(f"Waiting for private enrollment {meta['enrollment']}")
-        if meta.get("split_approval"):
-            request_gate(record["trial"], timeout=900)
-        elif meta.get("test_preauth"):
+        if meta.get("test_headscale"):
             request_gate(record["trial"], timeout=750)
         else:
             request_gate(record["trial"])
@@ -353,43 +350,17 @@ def verify_receipts(request, state=Path("/var/lib")):
             receipt["keys"]["ssh"].startswith("ssh-mldsa44-ed25519 "), "Missing public identities")
 
 
-def pending_approval(request):
-    # The admin owns this directory. The SSH role can only connect to this socket.
-    uid = pwd.getpwnam("sandbox-approve").pw_uid
-    path = TRIAL / "approval.sock"
-    try:
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
-            listener.bind(str(path))
-            os.chown(path, uid, -1)
-            listener.listen(1)
-            listener.settimeout(120)
-            progress(f"Server {request['server']} snapshot {request['snapshot']}. "
-                     "Run ./scripts/approve in WSL within 120 seconds.")
-            conn, _ = listener.accept()
-            with conn:
-                _, peer, _ = struct.unpack("3i", conn.getsockopt(socket.SOL_SOCKET,
-                                                                socket.SO_PEERCRED, 12))
-                require(peer == uid, "Wrong approval account")
-                path.unlink()
-                sp.run(["/run/current-system/sw/bin/sandbox-preauth", request["job"]],
-                       stdin=conn, stdout=conn, check=True, timeout=390)
-    finally:
-        path.unlink(missing_ok=True)
-
-
 def run_gate(meta, ids):
     require(set(ids) == {"server", "network", "firewall"} and
             all(type(value) is int and value > 0 for value in ids.values()), "Invalid trial IDs")
     request = dict(ids, job=meta["enrollment"], snapshot=meta["snapshot"], expires=int(time.time()) + 300)
     path = TRIAL / "request.json"
     with path.open("x") as f:
-        json.dump(request, f)
+        json.dump(dict(request=request, phase="prove") if meta.get("test_headscale") else request, f)
     try:
         sp.run(["systemctl", "start", "sandbox-gate.service"], check=True, timeout=345)
         verify_receipts(request)
-        if meta.get("split_approval"):
-            pending_approval(request)
-        elif meta.get("test_preauth"):
+        if meta.get("test_headscale"):
             sp.run(["/run/current-system/sw/bin/sandbox-preauth", request["job"]],
                    check=True, timeout=390)
     finally:
@@ -553,13 +524,9 @@ def candidate_meta(candidate, revision, enrollment=False, build=None):
 
 def approve(meta):
     job = "img-" + secrets.token_hex(8)
-    if meta.get("split_approval"):
-        action = "approval-test"
-        print(f"{job}: attach a temporary private network, create and delete one billable CX23 "
-              f"from snapshot {meta['snapshot']}, test approval from WSL and expire the key.")
-    elif meta.get("test_preauth"):
-        action = "preauth-test"
-        progress(f"{job}: private network, one disposable billable CX23, snapshot {meta['snapshot']}.")
+    if meta.get("test_headscale"):
+        action = "headscale-test"
+        progress(f"{job}: private network, one billable CX23 from snapshot {meta['snapshot']}, register and remove one trial node.")
     elif "enrollment" in meta:
         action = "enroll-test"
         print(f"{job}: attach control-01 to a temporary network, create and delete one "
@@ -572,10 +539,7 @@ def approve(meta):
         action = "publish"
         print(f"{job}: allow SSH only from control-01 public IPv4, create and delete a CX23 "
               "in fsn1, retain a billable candidate snapshot.")
-    if meta.get("test_preauth"):
-        require(sys.stdin.readline(32).strip() == action, "Cancelled")
-    else:
-        require(input(f"Type {action} to continue: ") == action, "Cancelled")
+    require(input(f"Type {action} to continue: ") == action, "Cancelled")
     with APPROVAL.open("x") as f:
         json.dump(dict(job=job, meta=meta), f)
     try:
@@ -613,8 +577,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--apply", action="store_true", help="create billable cloud resources")
-    mode.add_argument("--test-approval", metavar="JOB", help="admin trial with separate WSL approval")
-    mode.add_argument("--test-preauth", metavar="JOB", help="WSL-only disposable authorization trial")
+    mode.add_argument("--test-headscale", metavar="JOB", help="disposable Headscale registration trial")
     mode.add_argument("--test-enrollment", metavar="JOB", help="test private enrollment on one billable clone")
     mode.add_argument("--test", metavar="JOB", help="validate a candidate using two billable clones")
     mode.add_argument("--audit", metavar="JOB", help="list temporary resources for a job")
@@ -654,18 +617,12 @@ def main():
             check_token(TOKEN)
         print(json.dumps(dict(**capacity(), revision=revision, credential=TOKEN.exists()), indent=2))
         return
-    if args.test_approval is not None:
-        authorized = Path("/etc/ssh/authorized_keys.d/sandbox-approve")
-        require(authorized.is_file() and len(authorized.read_text().strip().splitlines()) >= 2,
-                "Deploy dedicated approval keys before starting a trial")
-        args.test_enrollment = args.test_approval
-    if args.test_preauth is not None:
-        require(not sys.stdin.isatty() and not sys.stdout.isatty(), "Use ./scripts/prepare-headscale in WSL")
-        args.test_enrollment = args.test_preauth
+    if args.test_headscale is not None:
+        args.test_enrollment = args.test_headscale
     if args.apply or args.test is not None or args.test_enrollment is not None:
         require(TOKEN.exists(), "Provision image-publisher-token via agenix-rekey first")
         check_token(TOKEN)
-        require(sys.stdin.isatty() or args.test_preauth is not None, "Publication requires an interactive terminal")
+        require(sys.stdin.isatty(), "Publication requires an interactive terminal")
     with LOCK.open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         for unit in ("image-build", "image-publish"):
@@ -676,10 +633,8 @@ def main():
                 check_token(TOKEN.parent / name)
             meta = candidate_meta(args.test_enrollment, revision, enrollment=True,
                                   build=lambda: build_report(revision))
-            if args.test_approval is not None:
-                meta["split_approval"] = True
-            if args.test_preauth is not None:
-                meta["test_preauth"] = True
+            if args.test_headscale is not None:
+                meta["test_headscale"] = True
             return approve(meta)
         if args.test is not None:
             return approve(candidate_meta(args.test, revision))

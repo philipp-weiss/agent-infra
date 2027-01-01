@@ -2,8 +2,8 @@
 
 Image publication runs on `control-01`. Publication and two-clone
 validation passed a cloud trial. Project creation remains a proposal.
-The controller coordinates
-jobs and WSL authorizes them with the YubiKey. No personal SSH agent,
+An authenticated controller admin authorizes each trial. The controller
+issues a short-lived Headscale key after verifying the clone. No personal SSH agent,
 Hetzner token or Headscale admin credential enters a sandbox.
 
 ## Publish an image once per release
@@ -226,80 +226,31 @@ If interrupted, audit the **new** img- job ID with `sudo sandbox-image
 --audit "$test_job"` and check the controller attachment before retrying.
 A clean audit covers labeled temporary resources only.
 
-## Approve a pending trial from WSL
+## Test Headscale enrollment from the controller
 
-The optional `sandbox-approve` account can connect only from the management
-workstation. Its SSH command relays one pending approval through a local
-Unix socket. It has no sudo rule, interactive login, forwarding or
-permission to start trials. The admin still starts trials on control-01.
-
-### One-time setup
-
-With the YubiKey attached in WSL run `./scripts/approval-keys`. Choose a
-passphrase for the hybrid key. The helper keeps private keys under
-`~/.ssh` and writes only the two comment-free public keys under
-`hosts/control-01`. Review both before making them visible to the flake.
+Use the existing authenticated admin shell on control-01. Publish a
+candidate containing the registration client first. Use the publication
+job ID, not the snapshot number.
 
 ```bash
-git add -N hosts/control-01/approval.pub hosts/control-01/approval-pq.pub
-./scripts/test-ssh control-approval
-nix flake check
+sudo sandbox-image --test-headscale "$job"
 ```
 
-Deploy the reviewed commit before using the approval account. Missing
-keys keep the role out of AllowUsers. A partial pair fails evaluation.
+Confirm with `headscale-test`. This authorizes one billable disposable
+clone, the temporary private link and one ephemeral Headscale node. The
+controller rechecks the verified clone and issues a single-use five-minute
+key tagged only `tag:sandbox`. It encrypts the key to the clone's age
+recipient. A second pinned TLS exchange requires the same identities and
+job before delivery. The clone uses an in-memory key file and a temporary
+userspace Tailscale daemon with SSH, route and DNS acceptance disabled.
 
-### Trial
-
-1. From WSL, run `./scripts/approve --connect` to authenticate the
-   restricted account before starting the timer. This is optional.
-2. In your existing controller admin session, run
-   `sudo sandbox-image --test-approval "$job"` using the publication ID.
-   Review the snapshot and confirm with `approval-test`. The usual billable
-   disposable clone and temporary private network are created.
-3. When the controller displays the server and snapshot, run
-   `./scripts/approve` in WSL within 120 seconds. Check both numbers
-   against the controller terminal before typing `approve`. Complete the
-   hardware challenge and agenix rekey prompts. The key is expired at
-   the end of the exercise. Verify cleanup in the controller terminal.
-4. Use `./scripts/approve --close` to end connection reuse early.
-
-Only the approval connection persists, for ten idle minutes. A process
-running as your WSL user could reuse that connection to see public job
-details or interrupt the trial. It still needs the hardware challenge
-to authorize issuance. Admin SSH connections remain independent. An
-interrupted or timed-out exchange fails the trial and triggers cleanup.
-
-## Test Headscale key approval from WSL
-
-After deploying the controller, connect the management WireGuard tunnel
-and run the following in WSL using a **publication** job ID.
-
-```bash
-./scripts/prepare-headscale "$job"
-```
-
-Typing `preauth-test` authorizes one billable private enrollment trial.
-It uses the same snapshot verification and cleanup as the preceding test.
-WSL connects over the pinned admin SSH channel. Keep the terminal open.
-After the private handshake, check the displayed server and snapshot.
-Type `approve` to decrypt a fresh YubiKey challenge bound to the job,
-the public identities and the sandbox tag. Approval has a 100-second
-window. The controller checks the live provider attachments again before
-claiming the job and issuing one single-use, five-minute `tag:sandbox` key.
-
-Only the master-encrypted key travels to WSL. Expect another YubiKey
-prompt as agenix-rekey re-encrypts it to the verified host recipient.
-The temporary flake uses the project lock and contains public data and
-ciphertext only. Nix may retain encrypted inputs until garbage collection.
-WSL checks the output format and discards the test ciphertext. The
-controller expires the key by ID on success or failure. An abrupt kill or
-API failure can leave it valid until the five-minute expiry. Review
-`/var/lib/sandbox-preauth/<enrollment-job>.json` on control-01 for the ID
-when available. Use the same image job audit procedure on interruption.
-
-This exercise does not send the key to the clone or register a node.
-Actual delivery belongs with the signed project configuration.
+The controller compares the online node with the expected name, tag, key
+ID, public node key and addresses. It expires the enrollment key, removes
+only the matching trial node and audits cloud cleanup. The trial does not
+grant SSH access or install a persistent project configuration. If interrupted,
+check Headscale nodes and key IDs against `/var/lib/sandbox-preauth/`
+as well as running the image job audit. Unmatched nodes require review.
+Administrative SSH and long-lived secrets still use the YubiKey.
 
 ## Bootstrap identity exchange
 
@@ -336,8 +287,8 @@ loopback TLS test with disposable keys.
   file alone as incomplete. Reconcile interrupted jobs before retrying.
   Neither file grants access or establishes continuous network integrity.
 - The offline tests exercise TLS on loopback and simulate provider data,
-  firewall commands and service startup. Live networking, YubiKey approval,
-  configuration delivery, resource creation and teardown remain pending.
+  firewall commands and service startup. Disposable Headscale registration
+  has a separate local integration test.
 
 ## Create one project
 
@@ -359,13 +310,10 @@ loopback TLS test with disposable keys.
    the provider's network isolation and control plane for initial VM
    identity. It does not attest the VM's software. Keep the endpoint closed
    outside a pending job. Never accept a self-reported instance ID alone.
-4. WSL verifies the job over the existing authenticated management channel.
-   Build the project profile with the verified recipient, hostname, access
-   policy and actual workstation address. Issue a short-lived, single-use
-   Headscale key with only `tag:sandbox` just before activation. Pipe it into
-   the YubiKey-backed agenix-rekey workflow and deliver only the host-specific
-   ciphertext. Keep secrets out of user-data, OpenTofu state, arguments,
-   Git history and logs. A YubiKey prompt may be needed for each new VM.
+4. The controller checks both receipts and verifies the network again.
+   Issue a single-use Headscale key scoped to `tag:sandbox` and encrypt it
+   directly to the verified recipient. Keep long-lived project secrets in
+   the YubiKey-backed agenix-rekey workflow.
 5. The client verifies an operator-signed manifest binding the job, host
    keys, release and expected system closure. Verify the closure before
    activation. The age key must exist before agenix runs. Retry interrupted

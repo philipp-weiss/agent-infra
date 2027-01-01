@@ -114,7 +114,8 @@ in
         pkgs.openssh
         pkgs.iproute2
         pkgs.curl
-      ];
+      ]
+      ++ lib.optional (!controller) pkgs.tailscale;
       after = [ "network-online.target" ] ++ lib.optional (!controller) "sandbox-identity.service";
       requires = lib.optional (!controller) "sandbox-identity.service";
       wants = [ "network-online.target" ];
@@ -136,6 +137,9 @@ in
         }
         // lib.optionalAttrs (!controller) {
           RestrictAddressFamilies = common.RestrictAddressFamilies ++ [ "AF_NETLINK" ];
+          RuntimeDirectory = "sandbox-client";
+          RuntimeDirectoryMode = "0700";
+          RemainAfterExit = true;
           Restart = "on-failure";
           RestartSec = "10s";
         };

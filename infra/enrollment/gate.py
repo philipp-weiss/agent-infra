@@ -118,16 +118,20 @@ def close(directory, run):
     marker.unlink()
 
 
-def enroll(req, directory, run=subprocess.run, verify_link=inspect):
+def enroll(req, directory, run=subprocess.run, verify_link=inspect, phase="identity", envelope=None):
     check_request(req)
     verified = Path(os.environ["STATE_DIRECTORY"]) / (req["job"] + ".json")
+    require(phase in ("identity", "prove", "join"), "Invalid enrollment phase")
+    if phase == "join":
+        require(json.loads(verified.read_text()) == req and envelope, "Unverified delivery")
+        verified = verified.with_suffix(".joined")
     require(not verified.exists(), "Job already verified")
     verify_link(req)
     pending = directory / "pending.json"
     job = {key: req[key] for key in ("job", "expires", "server")}
     job.update(peer=PEER, interface=NIC)
     with pending.open("x") as stream:
-        json.dump(job, stream)
+        json.dump(dict(job=job, phase=phase, envelope=envelope) if phase != "identity" else job, stream)
     try:
         check_request(req)
         temp = directory / "firewall.tmp"
@@ -150,7 +154,10 @@ def main(action, directory):
     else:
         require(action == "enroll", "Unknown gate action")
         request = json.loads((Path(os.environ["CREDENTIALS_DIRECTORY"]) / "request").read_text())
-        enroll(request, directory)
+        if "request" in request:
+            enroll(request["request"], directory, phase=request["phase"], envelope=request.get("envelope"))
+        else:
+            enroll(request, directory)
 
 
 if __name__ == "__main__":

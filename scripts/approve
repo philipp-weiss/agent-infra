@@ -1,8 +1,0 @@
-#!/usr/bin/env bash
-set -euo pipefail
-cd "$(dirname "$0")/.."
-case ${1:-} in
-  --connect|--close) exec ./agent-ssh control-approval "$1" ;;
-  "") exec nix develop -c python3 -B infra/enrollment/approve.py --pending ;;
-  *) echo "Usage: $0 [--connect|--close]" >&2; exit 2 ;;
-esac

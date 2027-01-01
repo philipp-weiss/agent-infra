@@ -1,5 +1,0 @@
-#!/usr/bin/env bash
-set -euo pipefail
-cd "$(dirname "$0")/.."
-[[ $# == 1 && $1 =~ ^img-[0-9a-f]{16}$ ]] || { echo "Usage: $0 PUBLICATION_JOB" >&2; exit 2; }
-exec nix develop -c python3 -B infra/enrollment/approve.py "$1"

@@ -220,7 +220,8 @@ The rules cover the tailnet only. Public internet egress remains available.
 ## Sandbox enrollment
 
 Use a short-lived, single-use Headscale preauth key scoped to `tag:sandbox`.
-Encrypt it with the enrolled YubiKey using agenix-rekey. Keep plaintext out
+For the [disposable trial](docs/sandbox-provisioning.md#test-headscale-enrollment-from-the-controller), the controller encrypts it directly to the verified clone.
+Keep long-lived secrets in YubiKey-backed agenix-rekey. Keep plaintext out
 of Git, the Nix store and terminal history. The project explicitly pairs the YubiKey
 plugin descriptor with its hybrid `age1tagpq1` recipient. Forks must replace
 both public files before encrypting anything.

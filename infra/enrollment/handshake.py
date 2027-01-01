@@ -1,4 +1,4 @@
-"""One private connection per pending job. Collect public identities only."""
+"""One private connection per pending job. Prove identities before optional Headscale enrollment."""
 import base64
 import ipaddress
 import json
@@ -59,9 +59,45 @@ def transcript(job, keys, nonce):
     return encode([NAMESPACE, job, keys, nonce])
 
 
-def prove(stream, server, ssh=SSH, age=AGE):
+def register(job, encrypted, age, directory, url="https://headscale.pweiss.org"):
+    """Run a disposable userspace node. Keep the key off disk and argv."""
+    check_job(job)
+    payload = json.loads(run("age", "-d", "-i", age, data=base64.b64decode(encrypted, validate=True)))
+    require(payload["job"] == job["job"] and payload["server"] == job["server"]
+            and 0 < payload["expires"] - time.time() <= 300, "Wrong or expired delivery")
+    sock = directory / "tailscaled.sock"
+    daemon = subprocess.Popen(["tailscaled", "--tun=userspace-networking", "--state=mem:",
+                               "--statedir=" + str(directory), "--socket=" + str(sock), "--no-logs-no-support"],
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        for _ in range(100):
+            require(daemon.poll() is None, "Trial tailscaled failed to start")
+            if sock.exists():
+                break
+            time.sleep(0.1)
+        cli = ["tailscale", "--socket=" + str(sock)]
+        with os.fdopen(os.memfd_create("trial-auth"), "wb") as fd:
+            fd.write(payload["auth"].encode())
+            fd.flush()
+            result = subprocess.run([*cli, "up", "--login-server=" + url, "--hostname=" + job["job"],
+                                     "--auth-key=file:/proc/self/fd/" + str(fd.fileno()),
+                                     "--accept-dns=false", "--accept-routes=false", "--ssh=false",
+                                     "--timeout=45s"], pass_fds=(fd.fileno(),), timeout=55, capture_output=True)
+            require(result.returncode == 0, "Headscale registration failed")
+        status = json.loads(run(*cli, "status", "--json", "--peers=false"))
+        me = status["Self"]
+        require(status["BackendState"] == "Running" and me["Tags"] == ["tag:sandbox"],
+                "Unexpected trial node state or tags")
+        return dict(node_key=me["PublicKey"], ips=me["TailscaleIPs"]), daemon
+    except BaseException:
+        daemon.terminate()
+        raise
+
+
+def prove(stream, server, ssh=SSH, age=AGE, expected=None):
     job = receive(stream)
     check_job(job)
+    require(expected is None or expected == job, "Enrollment job changed")
     require(job["server"] == server, "Unexpected instance ID")
     keys = {"ssh": run("ssh-keygen", "-y", "-f", ssh).decode().strip(),
             "age": run("age-keygen", "-y", age).decode().strip()}
@@ -72,19 +108,35 @@ def prove(stream, server, ssh=SSH, age=AGE):
     signature = run("ssh-keygen", "-Y", "sign", "-q", "-f", ssh, "-n", NAMESPACE,
                     data=transcript(job, keys, nonce))
     send(stream, signature.decode())
-    require(receive(stream) == "recorded", "Missing receipt")
+    reply = receive(stream)
+    if reply == "reconnect":
+        return job
+    if isinstance(reply, dict):
+        require(expected is not None, "Unexpected enrollment envelope")
+        result, daemon = register(job, reply["envelope"], age, Path(os.environ["RUNTIME_DIRECTORY"]))
+        send(stream, result)
+        require(receive(stream) == "recorded", "Missing registration receipt")
+        # RemainAfterExit keeps the userspace daemon alive for controller verification.
+        return None
+    require(reply == "recorded", "Missing receipt")
 
 
-def collect(stream, job, peer, state):
+def collect(stream, job, peer, state, phase="identity", envelope=None):
     check_job(job)
     require(peer == job["peer"], "Unexpected source address")
     receipt = state / (job["job"] + ".json")
+    if phase == "join":
+        first = json.loads(receipt.read_text())
+        require(first["job"] == job and envelope, "Unverified delivery")
+        receipt = receipt.with_suffix(".joined")
     require(not receipt.exists(), "Job already recorded")
     send(stream, job)
     keys = receive(stream)
     require(set(keys) == {"ssh", "age"} and
             re.fullmatch(r"ssh-mldsa44-ed25519 [A-Za-z0-9+/]+=*", keys["ssh"]) and
             re.fullmatch(r"age1pq1[a-z0-9]+", keys["age"]), "Invalid public identities")
+    if phase == "join":
+        require(first["keys"] == keys, "Clone identities changed")
     nonce = secrets.token_hex(32)
     challenge = run("age", "-r", keys["age"], data=nonce.encode())
     send(stream, base64.b64encode(challenge).decode())
@@ -96,18 +148,27 @@ def collect(stream, job, peer, state):
         run("ssh-keygen", "-Y", "verify", "-f", tmp / "allowed", "-I", "clone",
             "-n", NAMESPACE, "-s", tmp / "signature", data=transcript(job, keys, nonce))
         check_job(job)
-        (tmp / "receipt").write_bytes(encode({"job": job, "keys": keys}))
+        result = {"job": job, "keys": keys}
+        if phase == "join":
+            send(stream, dict(envelope=envelope))
+            result = receive(stream)
+            require(set(result) == {"node_key", "ips"} and isinstance(result["ips"], list)
+                    and re.fullmatch("nodekey:[a-f0-9]{64}", result["node_key"]), "Invalid node proof")
+        (tmp / "receipt").write_bytes(encode(result))
         os.link(tmp / "receipt", receipt)
-    send(stream, "recorded")
+    send(stream, "reconnect" if phase == "prove" else "recorded")
 
 
 def listen(credentials, state, address):
-    job = json.loads((credentials / "pending").read_text())
+    pending = json.loads((credentials / "pending").read_text())
+    phase = pending.get("phase", "identity")
+    job = pending if phase == "identity" else pending["job"]
     check_job(job)
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.minimum_version = ssl.TLSVersion.TLSv1_3
     context.load_cert_chain(credentials / "certificate", credentials / "key")
     with socket.socket() as listener:
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         listener.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, job["interface"].encode())
         listener.bind((address, PORT))
         listener.listen(1)
@@ -117,10 +178,11 @@ def listen(credentials, state, address):
             require(peer == job["peer"], "Unexpected source address")
             conn.settimeout(15)
             with context.wrap_socket(conn, server_side=True) as tls, tls.makefile("rwb") as stream:
-                collect(stream, job, peer, state)
+                tls.settimeout(85 if phase == "join" else 15)
+                collect(stream, job, peer, state, phase, pending.get("envelope"))
 
 
-def connect(address, certificate, server, ssh=SSH, age=AGE, port=PORT):
+def connect(address, certificate, server, ssh=SSH, age=AGE, port=PORT, expected=None):
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     context.minimum_version = ssl.TLSVersion.TLSv1_3
     context.load_verify_locations(cafile=str(certificate))
@@ -129,7 +191,7 @@ def connect(address, certificate, server, ssh=SSH, age=AGE, port=PORT):
         with context.wrap_socket(conn, server_hostname=address) as tls:
             require(tls.getpeercert(binary_form=True) == pin, "Controller certificate mismatch")
             with tls.makefile("rwb") as stream:
-                prove(stream, server, ssh, age)
+                return prove(stream, server, ssh, age, expected)
 
 
 if __name__ == "__main__":
@@ -143,6 +205,13 @@ if __name__ == "__main__":
                 "Private enrollment route unavailable")
         instance = run("curl", "--noproxy", "*", "-fsS", "--max-time", "5",
                        "http://169.254.169.254/hetzner/v1/metadata/instance-id")
-        connect(address, Path(sys.argv[2]), int(instance))
+        pending = connect(address, Path(sys.argv[2]), int(instance))
+        while pending:
+            check_job(pending)
+            time.sleep(2)
+            try:
+                pending = connect(address, Path(sys.argv[2]), int(instance), expected=pending)
+            except (ConnectionRefusedError, TimeoutError):
+                continue
     else:
         sys.exit("Unknown role")
