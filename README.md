@@ -37,17 +37,22 @@ Caddy, the publisher revision and credential, and public HTTPS health.
 A failed check after activation does not automatically roll back.
 
 `control-01` is the permanent Headscale coordinator and management host.
-It installs the `sandbox` CLI. Try the same commands locally from this checkout.
+Preview the configured profiles locally from this checkout.
 
 ```sh
 nix run .#sandbox -- list
 nix run .#sandbox -- plan playground
 ```
 
-On the control host use `sandbox list` and `sandbox plan playground`.
+On the control host use `sandbox profiles` and `sandbox plan playground`.
 The list shows configured profiles. The preview reads the selected profile
 (default `sandbox-01`) and reports its platform, tools and access settings.
 It does not query Hetzner, reserve names or create resources.
+
+From an existing controller admin shell, `sudo sandbox list` shows project
+records. See [project creation](docs/sandbox-provisioning.md#create-one-project)
+before using `sudo sandbox create NAME --from JOB`. This retains a billable
+VM. SSH access and automated destruction are still pending.
 
 ### Controller provisioning preview
 

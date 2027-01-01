@@ -289,22 +289,77 @@ def request_gate(ids, timeout=360):
         require(conn.recv(32) == b"verified", "Enrollment failed. Check sandbox-gate.service")
 
 
-def trial(call, meta, job, record):
+def project_name(name):
+    require(re.fullmatch("[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?", name)
+            and name not in ("control-01", "sandbox-01"), "Invalid or reserved project name")
+    return name
+
+
+def jobs():
+    for path in sorted(INVENTORY.glob("img-*.json")):
+        data = json.loads(path.read_text())
+        yield data
+
+
+def projects():
+    for data in jobs():
+        if "project" in data:
+            project_name(data["project"])
+            yield data
+
+
+def project_preflight(name, meta):
+    project_name(name)
+    validated = False
+    for item in jobs():
+        require(item.get("project") != name, "Project already recorded. Check sandbox list before retrying.")
+        if (item.get("candidate") == meta["candidate"] and item.get("snapshot") == meta["snapshot"]
+                and item.get("status") == "passed" and item.get("cleanup") == "verified"
+                and len(item.get("clones", [])) == 2):
+            validated = True
+    require(validated, "Run sudo sandbox-image --test " + meta["candidate"] + " before project creation")
+    nodes = json.loads(read("headscale", "nodes", "list", "--output", "json")) or []
+    require(not any(name in (n.get("name"), n.get("given_name")) for n in nodes),
+            "Headscale name collision")
+
+
+def list_projects():
+    print("PROJECT  STATUS  SERVER  FIREWALL  JOB  ENROLLMENT")
+    for item in projects():
+        ids = item.get("resources", {})
+        print(item["project"], item["status"], ids.get("server", "-"),
+              ids.get("firewall", "-"), item["job"], item["enrollment"], sep="  ")
+
+
+def trial(call, meta, job, record, checkpoint=lambda: None):
     check_candidate(call, meta)
     cid = isolated_controller(call)["id"]
     label = "enroll-job=" + meta["enrollment"]
+    project = meta.get("project")
+    if project:
+        project_name(project)
+        record["resources"] = {}
+        for kind in ("server", "firewall"):
+            require(not call(kind, "list", "--selector", "sandbox-project=" + project, output=True),
+                    "Project resources already exist")
     with ExitStack() as stack:
-        stack.callback(audit, call, job, record)
+        if not project:
+            stack.callback(audit, call, job, record)
 
         def create(kind, *args):
             call(kind, "create", "--name", job, "--label", "import-job=" + job,
-                 "--label", label, *args)
+                 "--label", label, *(["--label", "sandbox-project=" + project] if project else []), *args)
             obj = owned(call, kind, job, job)
             ref = obj["id"]
             require(kind != "server" or ref != cid, "Refusing controller as trial")
-            stack.callback(delete_owned, call, kind, ref, job)
+            if not project or kind == "network":
+                stack.callback(delete_owned, call, kind, ref, job)
+            if project:
+                record["resources"][kind] = ref
+                checkpoint()
+                require(obj["labels"].get("sandbox-project") == project, "Project label mismatch")
             require(obj["labels"].get("enroll-job") == meta["enrollment"], "Trial label mismatch")
-            progress(f"Trial {kind} {ref}")
+            progress(f"{project or 'Trial'} {kind} {ref}")
             return ref
 
         fw = create("firewall")
@@ -327,14 +382,33 @@ def trial(call, meta, job, record):
                 and not clone["rescue_enabled"] and not clone["private_net"] and not clone["volumes"]
                 and clone["public_net"]["firewalls"] == [{"id": fw, "status": "applied"}]
                 and not owned(call, "firewall", fw, job)["rules"], "Unexpected clone or firewall")
+        if project:
+            def detach_project():
+                server = owned(call, "server", vm, job)
+                owned(call, "network", net, job)
+                if any(link["network"] == net for link in server["private_net"]):
+                    call("server", "detach-from-network", "--network", net, vm)
+                require(not owned(call, "server", vm, job)["private_net"], "Project still attached")
+            stack.callback(detach_project)
         call("server", "attach-to-network", "--network", net, "--ip", PEER, vm)
         call("server", "poweron", vm)
         record["trial"] = dict(server=vm, network=net, firewall=fw)
         progress(f"Waiting for private enrollment {meta['enrollment']}")
-        if meta.get("test_headscale"):
+        if project or meta.get("test_headscale"):
             request_gate(record["trial"], timeout=750)
         else:
             request_gate(record["trial"])
+    if project:
+        require(not call("network", "list", "--selector", "import-job=" + job, output=True),
+                "Temporary network remains")
+        require(not describe(call, "server", cid)["private_net"], "Controller still attached")
+        server = owned(call, "server", vm, job)
+        require(server["status"] == "running" and not server["private_net"]
+                and server["public_net"]["firewalls"] == [{"id": fw, "status": "applied"}]
+                and not owned(call, "firewall", fw, job)["rules"], "Unexpected final project state")
+        record["status"] = "enrolled"
+        progress(f"Retained {project} server {vm} and firewall {fw}. Bootstrap network removed.")
+        return
     record["status"] = "passed"
     progress("Private enrollment and cleanup passed")
 
@@ -354,14 +428,16 @@ def run_gate(meta, ids):
     require(set(ids) == {"server", "network", "firewall"} and
             all(type(value) is int and value > 0 for value in ids.values()), "Invalid trial IDs")
     request = dict(ids, job=meta["enrollment"], snapshot=meta["snapshot"], expires=int(time.time()) + 300)
+    headscale = meta.get("test_headscale") or meta.get("project")
     path = TRIAL / "request.json"
     with path.open("x") as f:
-        json.dump(dict(request=request, phase="prove") if meta.get("test_headscale") else request, f)
+        json.dump(dict(request=request, phase="prove") if headscale else request, f)
     try:
         sp.run(["systemctl", "start", "sandbox-gate.service"], check=True, timeout=345)
         verify_receipts(request)
-        if meta.get("test_headscale"):
-            sp.run(["/run/current-system/sw/bin/sandbox-preauth", request["job"]],
+        if headscale:
+            options = [project_name(meta["project"])] if "project" in meta else []
+            sp.run(["/run/current-system/sw/bin/sandbox-preauth", request["job"], *options],
                    check=True, timeout=390)
     finally:
         path.unlink(missing_ok=True)
@@ -486,19 +562,24 @@ def publish_worker(revision, credentials):
     record = dict(meta, job=job, status="incomplete")
     with path.open("x") as f:
         json.dump(record, f, indent=2)
+    def checkpoint():
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(record, indent=2))
+        tmp.replace(path)
+
     token = (credentials / "token").read_text().strip()
     require(token and not re.search(r"\s", token), "Invalid API token")
     try:
         with tempfile.TemporaryDirectory() as tmp:
             call = cloud_cli(token, Path(tmp) / "cli.toml")
             if "enrollment" in meta:
-                trial(call, meta, job, record)
+                trial(call, meta, job, record, checkpoint)
             elif "candidate" in meta:
                 validate(call, meta, job, record)
             else:
                 publish(call, raw, meta, job, record)
     finally:
-        path.write_text(json.dumps(record, indent=2))
+        checkpoint()
 
 
 def candidate_meta(candidate, revision, enrollment=False, build=None):
@@ -524,7 +605,11 @@ def candidate_meta(candidate, revision, enrollment=False, build=None):
 
 def approve(meta):
     job = "img-" + secrets.token_hex(8)
-    if meta.get("test_headscale"):
+    if "project" in meta:
+        action = "create " + project_name(meta["project"])
+        progress(f"{job}: attach controller temporarily, retain one billable CX23 in fsn1 "
+                 f"from snapshot {meta['snapshot']} and a firewall, even on failure. SSH stays closed.")
+    elif meta.get("test_headscale"):
         action = "headscale-test"
         progress(f"{job}: private network, one billable CX23 from snapshot {meta['snapshot']}, register and remove one trial node.")
     elif "enrollment" in meta:
@@ -576,6 +661,9 @@ def build_report(revision):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--list-projects", action="store_true", help=argparse.SUPPRESS)
+    mode.add_argument("--create-project", metavar="NAME", help=argparse.SUPPRESS)
+    parser.add_argument("--from", dest="candidate", metavar="JOB", help=argparse.SUPPRESS)
     mode.add_argument("--apply", action="store_true", help="create billable cloud resources")
     mode.add_argument("--test-headscale", metavar="JOB", help="disposable Headscale registration trial")
     mode.add_argument("--test-enrollment", metavar="JOB", help="test private enrollment on one billable clone")
@@ -612,6 +700,12 @@ def main():
             return build_worker(revision)
         return publish_worker(revision, Path(os.environ["CREDENTIALS_DIRECTORY"]))
     check_controller()
+    require((args.create_project is None) == (args.candidate is None), "Use sandbox create NAME --from JOB")
+    if args.list_projects:
+        return list_projects()
+    if args.create_project is not None:
+        project_name(args.create_project)
+        args.test_enrollment = args.candidate
     if args.check:
         if TOKEN.exists():
             check_token(TOKEN)
@@ -633,6 +727,9 @@ def main():
                 check_token(TOKEN.parent / name)
             meta = candidate_meta(args.test_enrollment, revision, enrollment=True,
                                   build=lambda: build_report(revision))
+            if args.create_project is not None:
+                project_preflight(args.create_project, meta)
+                meta["project"] = args.create_project
             if args.test_headscale is not None:
                 meta["test_headscale"] = True
             return approve(meta)

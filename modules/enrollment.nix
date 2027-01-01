@@ -139,7 +139,9 @@ in
           RestrictAddressFamilies = common.RestrictAddressFamilies ++ [ "AF_NETLINK" ];
           RuntimeDirectory = "sandbox-client";
           RuntimeDirectoryMode = "0700";
-          RemainAfterExit = true;
+          StateDirectory = "sandbox-client";
+          StateDirectoryMode = "0700";
+          Type = "simple";
           Restart = "on-failure";
           RestartSec = "10s";
         };

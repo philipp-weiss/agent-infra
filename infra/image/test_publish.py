@@ -1,6 +1,7 @@
 """Offline publication tests. No cloud API, SSH connection or block devices."""
 from concurrent.futures import ThreadPoolExecutor
 import io
+import json
 from pathlib import Path
 import tempfile
 import unittest
@@ -107,12 +108,17 @@ class Publication(unittest.TestCase):
                     p.validate(*args)
                     self.assertEqual(args[-1]["status"], "passed")
 
-    def run_trial(self, failure=None):
+    def run_trial(self, failure=None, project=None):
         self.ids["network"] = 7
         self.builder["image"] = {"id": 6}
         meta = dict(snapshot=6, candidate="img-" + "f"*16, enrollment="enroll-" + "b"*32)
 
+        if project:
+            meta["project"] = project
+
         def cloud(kind, cmd, *args, output=False):
+            if project and cmd == "list" and args[-1] == "sandbox-project=" + project:
+                return []
             if (kind, cmd) == ("image", "describe"):
                 return dict(id=6, type="snapshot", status="available", architecture="x86",
                             labels={"import-job": meta["candidate"]})
@@ -123,12 +129,58 @@ class Publication(unittest.TestCase):
             obj = self.cloud(kind, cmd, *args, output=output)
             if cmd == "describe" and obj is not self.ctrl:
                 obj["labels"]["enroll-job"] = meta["enrollment"]
+                obj["labels"]["sandbox-project"] = project
             return obj
 
         with patch.object(p, "read", return_value="1"), patch.object(p, "wait_private_route"), \
                 patch.object(p, "request_gate", side_effect=failure) as gate:
             p.trial(cloud, meta, JOB, self.record)
-            gate.assert_called_once_with(dict(server=5, network=7, firewall=3))
+            gate.assert_called_once_with(dict(server=5, network=7, firewall=3),
+                                         **({"timeout": 750} if project else {}))
+
+    def test_project(self):
+        self.run_trial(project="demo")
+        self.assertEqual(self.record["status"], "enrolled")
+        self.assertEqual(self.record["resources"]["server"], 5)
+        self.assertEqual([e[0] for e in self.events if e[1] == "delete"], ["network"])
+        self.assertEqual(self.ctrl["private_net"], [])
+
+    def test_project_failure_keeps_server(self):
+        with self.assertRaisesRegex(RuntimeError, "no proof"):
+            self.run_trial(RuntimeError("no proof"), project="demo")
+        self.assertEqual([e[0] for e in self.events if e[1] == "delete"], ["network"])
+        self.assertEqual(self.record["resources"]["firewall"], 3)
+        self.assertEqual(self.ctrl["private_net"], [])
+
+    def test_project_preflight(self):
+        meta = dict(snapshot=6, candidate=JOB)
+        rows = []
+        with patch.object(p, "jobs", return_value=rows), patch.object(p, "read", return_value="[]") as read:
+            with self.assertRaisesRegex(RuntimeError, "--test"):
+                p.project_preflight("demo", meta)
+            rows.append(dict(meta, status="passed", cleanup="verified", clones=[{}, {}]))
+            p.project_preflight("demo", meta)
+            read.return_value = '[{"given_name":"demo"}]'
+            with self.assertRaisesRegex(RuntimeError, "collision"):
+                p.project_preflight("demo", meta)
+            rows.append(dict(project="demo", status="incomplete"))
+            with self.assertRaisesRegex(RuntimeError, "already recorded"):
+                p.project_preflight("demo", meta)
+
+    def test_project_list(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(p, "INVENTORY", Path(tmp)), \
+                patch("sys.stdout", new_callable=io.StringIO) as output:
+            (p.INVENTORY / (JOB + ".json")).write_text(json.dumps(dict(
+                project="demo", status="enrolled", resources=dict(server=5, firewall=3),
+                job=JOB, enrollment="enroll-abc")))
+            p.list_projects()
+            self.assertIn("demo  enrolled  5  3", output.getvalue())
+
+    def test_project_names(self):
+        for name in ("control-01", "sandbox-01", "../x", "x-", "a"*64, ""):
+            with self.assertRaises(RuntimeError):
+                p.project_name(name)
+        self.assertEqual(p.project_name("my-project"), "my-project")
 
     def test_private_trial(self):
         self.run_trial()

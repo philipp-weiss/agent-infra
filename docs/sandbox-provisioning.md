@@ -1,7 +1,7 @@
 # Sandbox provisioning design
 
 Image publication runs on `control-01`. Publication and two-clone
-validation passed a cloud trial. Project creation remains a proposal.
+validation passed a cloud trial. Persistent project creation awaits its first cloud trial.
 An authenticated controller admin authorizes each trial. The controller
 issues a short-lived Headscale key after verifying the clone. No personal SSH agent,
 Hetzner token or Headscale admin credential enters a sandbox.
@@ -292,10 +292,37 @@ loopback TLS test with disposable keys.
 
 ## Create one project
 
-1. Validate the project name and lock its inventory entry. Pin the approved
-   snapshot and flake revision. Use a separate OpenTofu root and private
-   state per project. Check for collisions with existing VMs, controller
-   names and Headscale records. Abort on replacement or deletion.
+In the controller admin shell, use the publication job for an image with
+persistent client support. A successful two-clone test of this snapshot
+is required. Each test creates two temporary billable servers.
+
+```bash
+sudo sandbox-image --test "$job"
+sudo sandbox create playground --from "$job"
+sudo sandbox list
+```
+
+Confirm with `create playground`. This retains one billable CX23, an inbound
+deny firewall and a persistent Headscale node. A controller lock serializes
+creation. The controller checks local records and Headscale names before
+approval. The publisher checks cloud labels before creating resources.
+The temporary network is detached and deleted after enrollment.
+
+The controller lists recorded state from `/var/lib/image-publish`, including
+incomplete jobs. It does not poll current VM health. The job and enrollment
+IDs link to the publisher record and `/var/lib/sandbox-preauth` receipt.
+Inspect both after interruption. Servers and firewalls may remain even
+on failure. Check the job labels before manual recovery. An existing
+record blocks duplicate creation. Automated teardown is pending.
+
+The userspace Tailscale client resumes from root-only state under
+`/var/lib/sandbox-client` after reboot. Never publish an enrolled disk as
+a base image. SSH remains closed. Project credentials, workload activation
+and interactive access are future steps.
+
+### Provisioning design and remaining work
+
+1. Bind each project to a validated snapshot and the deployed revision.
 2. Attach a firewall denying unsolicited public inbound traffic at creation.
    Keep the management WireGuard link independent. Create a temporary
    Hetzner Network with just the controller and the new VM, no routes or

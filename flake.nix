@@ -35,10 +35,12 @@
     let
       system = "x86_64-linux";
       pkgs = nixpkgs.legacyPackages.${system};
-      cli = import ./packages/sandbox.nix {
+      sandboxArgs = {
         inherit pkgs;
         hosts = builtins.removeAttrs self.nixosConfigurations [ "control-01" ];
       };
+      cli = import ./packages/sandbox.nix sandboxArgs;
+      controllerCli = import ./packages/sandbox.nix (sandboxArgs // { inherit publisher; });
       publisher = pkgs.writeShellApplication {
         name = "sandbox-image";
         runtimeInputs = with pkgs; [
@@ -129,7 +131,7 @@
           { _module.args.imagePublisher = publisher; }
           {
             environment.systemPackages = [
-              cli
+              controllerCli
               publisher
             ];
           }
@@ -292,6 +294,8 @@
               ];
             }
             ''
+              ${controllerCli}/bin/sandbox profiles | grep -Fx sandbox-01
+              ${controllerCli}/bin/sandbox --help | grep -F 'sudo sandbox create'
               sandbox list | grep -Fx sandbox-01
               sandbox plan demo | jq -e '.previewOnly and .settings.subagents'
               for bad in control-01 sandbox-01 ../escape; do

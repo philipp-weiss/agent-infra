@@ -92,9 +92,39 @@ class Registration(unittest.TestCase):
         with patch.object(p, "command", local):
             self.issue()
             self.assertEqual(p.nodes(), [])
-        row, = json.loads(local("headscale", "preauthkeys", "list", "-o", "json"))
+        row = next(r for r in json.loads(local("headscale", "preauthkeys", "list", "-o", "json")) if r.get("ephemeral"))
         self.assertLessEqual(row["expiration"]["seconds"], time.time())
         self.assertTrue(row["used"])
+        self.req["job"] = "enroll-" + "b"*32
+        with tempfile.TemporaryDirectory(dir=self.root) as tmp, patch.dict(
+                os.environ, STATE_DIRECTORY=tmp), patch.object(p, "command", local):
+            directory = Path(tmp)
+            def persist(req, blob):
+                job = dict(job=req["job"], expires=req["expires"], server=req["server"],
+                           interface="lo", peer="10.247.93.3")
+                proof, self.daemon = h.register(job, blob, age, directory, "http://127.0.0.1:8080")
+                self.addCleanup(self.daemon.terminate)
+                return proof
+            p.issue(self.req, self.keys, self.root, persist, self.inspect, project="demo")
+            node, = p.nodes()
+            self.assertEqual(node["name"], "demo")
+            self.daemon.terminate()
+            self.daemon.wait(timeout=10)
+            with h.subprocess.Popen(h.daemon_args(directory, True), stderr=h.subprocess.DEVNULL) as restarted:
+                try:
+                    for _ in range(60):
+                        time.sleep(0.2)
+                        if (directory / "tailscaled.sock").exists():
+                            status = json.loads(h.run("tailscale", "--socket=" + str(directory / "tailscaled.sock"),
+                                                      "status", "--json"))
+                            if status["BackendState"] == "Running":
+                                self.assertEqual(status["Self"]["PublicKey"], node["node_key"])
+                                break
+                    else:
+                        self.fail("Node did not resume")
+                finally:
+                    restarted.terminate()
+            p.remove_trial("demo", node["pre_auth_key"]["id"])
 
 
 if __name__ == "__main__":

@@ -1,4 +1,4 @@
-"""Controller-only, disposable Headscale registration. No long-lived secrets."""
+"""Controller-only, Headscale registration. No long-lived secrets."""
 import base64
 import json
 import os
@@ -54,36 +54,41 @@ def remove_trial(job, key_id):
                          for n in nodes()), "Unverified trial node remains. Check Headscale inventory")
 
 
-def issue(req, keys, directory, deliver, inspect=gate.inspect):
+def issue(req, keys, directory, deliver, inspect=gate.inspect, project=None):
     gate.check_request(req)
     job = req["job"]
+    name = project or job
+    if project is not None:
+        gate.require(re.fullmatch(r"[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?", project)
+                     and project not in ("control-01", "sandbox-01"), "Invalid project")
     marker = directory / (job + ".json")
     gate.require(not marker.exists(), "Job already claimed")
-    gate.require(not any(job in (n.get("name"), n.get("given_name")) for n in nodes()),
+    gate.require(not any(name in (n.get("name"), n.get("given_name")) for n in nodes()),
                  "Headscale name collision")
     inspect(req)
     gate.check_request(req)
     with marker.open("x") as f:
         json.dump(dict(server=req["server"], status="claimed"), f)
     response = json.loads(command("headscale", "preauthkeys", "create", "--expiration", "5m",
-                                  "--ephemeral", "--tags", TAG, "--output", "json"))
+                                  *([] if project else ["--ephemeral"]), "--tags", TAG, "--output", "json"))
     key_id = response["id"]
     gate.require(type(key_id) is int and key_id > 0, "Invalid Headscale key ID")
+    keep = False
     try:
         until = response["expiration"]["seconds"]
-        gate.require(response["acl_tags"] == [TAG] and response.get("ephemeral") is True
+        gate.require(response["acl_tags"] == [TAG] and response.get("ephemeral", False) is (not bool(project))
                      and not any(response.get(k) for k in ("reusable", "used", "user"))
                      and 0 < until - time.time() <= 300, "Unexpected Headscale scope or lifetime")
         info = dict(server=req["server"], key_id=key_id, expires=until)
         marker.write_text(json.dumps(info))
         key = response["key"]
         gate.require(isinstance(key, str) and re.fullmatch(r"\S{32,512}", key), "Invalid key")
-        payload = json.dumps(dict(job=job, server=req["server"], auth=key, expires=until)).encode()
+        payload = json.dumps(dict(job=job, server=req["server"], auth=key, expires=until, project=project)).encode()
         blob = command("age", "-r", keys["age"], data=payload)
         gate.require(blob.startswith(b"age-encryption.org/v1\n-> mlkem768x25519 "), "Wrong recipient")
         result = deliver(req, base64.b64encode(blob).decode())
         for _ in range(10):
-            candidates = [n for n in nodes() if matches(n, job, key_id)]
+            candidates = [n for n in nodes() if matches(n, name, key_id)]
             if len(candidates) == 1 and candidates[0].get("online"):
                 break
             time.sleep(1)
@@ -94,11 +99,19 @@ def issue(req, keys, directory, deliver, inspect=gate.inspect):
                      sorted(node["ip_addresses"]) == sorted(result["ips"]) and result["ips"]
                      and not node.get("approved_routes"), "Unexpected Headscale identity or routes")
         info.update(node=node["id"], ips=result["ips"])
+        if project:
+            info.update(project=project, status="enrolled")
+            marker.write_text(json.dumps(info))
+            keep = True
     finally:
         try:
             command("headscale", "preauthkeys", "expire", "--id", str(key_id), "--force")
         finally:
-            remove_trial(job, key_id)
+            if not keep:
+                remove_trial(name, key_id)
+    if keep:
+        print(f"Verified project {name}, node {info['node']}. Expired key {key_id}.")
+        return
     marker.write_text(json.dumps(dict(info, status="verified-and-removed")))
     print(f"Verified sandbox node {info['node']}, expired key {key_id} and removed trial node.")
 
@@ -115,7 +128,8 @@ def deliver(req, envelope):
 def main():
     gate.require(os.geteuid() == 0, "Controller admin required")
     os.umask(0o077)
-    job, = sys.argv[1:]
+    job, *options = sys.argv[1:]
+    gate.require(len(options) <= 1, "Unexpected arguments")
     req, keys = receipts(job, Path("/var/lib"))
     state = Path("/var/lib/sandbox-preauth")
     state.mkdir(mode=0o700, exist_ok=True)
@@ -123,7 +137,7 @@ def main():
     def lookup(kind, resource):
         return gate.inventory(kind, resource, Path("/run/agenix/enrollment-inventory"))
 
-    issue(req, keys, state, deliver, inspect=lambda request: gate.inspect(request, lookup))
+    issue(req, keys, state, deliver, project=options[0] if options else None, inspect=lambda request: gate.inspect(request, lookup))
 
 
 if __name__ == "__main__":

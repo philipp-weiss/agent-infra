@@ -1,4 +1,8 @@
-{ pkgs, hosts }:
+{
+  pkgs,
+  hosts,
+  publisher ? null,
+}:
 let
   profiles = builtins.mapAttrs (
     _: host:
@@ -20,9 +24,29 @@ pkgs.writeShellApplication {
   name = "sandbox";
   runtimeInputs = [ pkgs.jq ];
   text = ''
+    ${pkgs.lib.optionalString (publisher != null) ''
+      if [[ $# == 1 && $1 == list ]]; then
+        exec ${publisher}/bin/sandbox-image --list-projects
+      elif [[ $# == 4 && $1 == create && $3 == --from ]]; then
+        exec ${publisher}/bin/sandbox-image --create-project="$2" --from="$4"
+      elif [[ $# == 1 && $1 == profiles ]]; then
+        set -- list
+      fi
+    ''}
     case "$*" in
       ""|help|--help|-h)
-        echo "sandbox list                    List configured sandbox profiles"
+        ${
+          if publisher == null then
+            ''
+              echo "sandbox list                    List configured sandbox profiles"
+            ''
+          else
+            ''
+              echo "sandbox profiles                List configured sandbox profiles"
+              echo "sudo sandbox list               List recorded projects"
+              echo "sudo sandbox create NAME --from JOB    Retain one billable project VM"
+            ''
+        }
         echo "sandbox plan NAME [PROFILE]     Preview a new sandbox locally"
         exit 0 ;;
     esac

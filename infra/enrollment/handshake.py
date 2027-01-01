@@ -59,15 +59,23 @@ def transcript(job, keys, nonce):
     return encode([NAMESPACE, job, keys, nonce])
 
 
+def daemon_args(directory, persistent):
+    state = Path(os.environ["STATE_DIRECTORY"]) if persistent else directory
+    return ["tailscaled", "--tun=userspace-networking",
+            "--state=" + (str(state / "tailscaled.state") if persistent else "mem:"),
+            "--statedir=" + str(state), "--socket=" + str(directory / "tailscaled.sock"),
+            "--no-logs-no-support"]
+
+
 def register(job, encrypted, age, directory, url="https://headscale.pweiss.org"):
-    """Run a disposable userspace node. Keep the key off disk and argv."""
+    """Run a userspace node. Keep the key off disk and argv."""
     check_job(job)
     payload = json.loads(run("age", "-d", "-i", age, data=base64.b64decode(encrypted, validate=True)))
     require(payload["job"] == job["job"] and payload["server"] == job["server"]
             and 0 < payload["expires"] - time.time() <= 300, "Wrong or expired delivery")
     sock = directory / "tailscaled.sock"
-    daemon = subprocess.Popen(["tailscaled", "--tun=userspace-networking", "--state=mem:",
-                               "--statedir=" + str(directory), "--socket=" + str(sock), "--no-logs-no-support"],
+    project = payload.get("project")
+    daemon = subprocess.Popen(daemon_args(directory, bool(project)),
                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
         for _ in range(100):
@@ -79,7 +87,7 @@ def register(job, encrypted, age, directory, url="https://headscale.pweiss.org")
         with os.fdopen(os.memfd_create("trial-auth"), "wb") as fd:
             fd.write(payload["auth"].encode())
             fd.flush()
-            result = subprocess.run([*cli, "up", "--login-server=" + url, "--hostname=" + job["job"],
+            result = subprocess.run([*cli, "up", "--login-server=" + url, "--hostname=" + (project or job["job"]),
                                      "--auth-key=file:/proc/self/fd/" + str(fd.fileno()),
                                      "--accept-dns=false", "--accept-routes=false", "--ssh=false",
                                      "--timeout=45s"], pass_fds=(fd.fileno(),), timeout=55, capture_output=True)
@@ -88,6 +96,10 @@ def register(job, encrypted, age, directory, url="https://headscale.pweiss.org")
         me = status["Self"]
         require(status["BackendState"] == "Running" and me["Tags"] == ["tag:sandbox"],
                 "Unexpected trial node state or tags")
+        if project:
+            state = Path(os.environ["STATE_DIRECTORY"])
+            require((state / "tailscaled.state").is_file(), "Missing project state")
+            (state / "enrolled").touch(exist_ok=False)
         return dict(node_key=me["PublicKey"], ips=me["TailscaleIPs"]), daemon
     except BaseException:
         daemon.terminate()
@@ -116,8 +128,7 @@ def prove(stream, server, ssh=SSH, age=AGE, expected=None):
         result, daemon = register(job, reply["envelope"], age, Path(os.environ["RUNTIME_DIRECTORY"]))
         send(stream, result)
         require(receive(stream) == "recorded", "Missing registration receipt")
-        # RemainAfterExit keeps the userspace daemon alive for controller verification.
-        return None
+        return daemon
     require(reply == "recorded", "Missing receipt")
 
 
@@ -200,6 +211,10 @@ if __name__ == "__main__":
     if sys.argv[1] == "controller":
         listen(Path(os.environ["CREDENTIALS_DIRECTORY"]), Path(os.environ["STATE_DIRECTORY"]), address)
     elif sys.argv[1] == "client":
+        state = Path(os.environ["STATE_DIRECTORY"])
+        if (state / "enrolled").exists():
+            require((state / "tailscaled.state").is_file(), "Lost project state")
+            os.execvp("tailscaled", daemon_args(Path(os.environ["RUNTIME_DIRECTORY"]), True))
         route, = json.loads(run("ip", "-j", "-4", "route", "get", address))
         require(route.get("prefsrc") == "10.247.93.3" and route.get("gateway") == "10.247.93.1",
                 "Private enrollment route unavailable")
@@ -210,7 +225,11 @@ if __name__ == "__main__":
             check_job(pending)
             time.sleep(2)
             try:
-                pending = connect(address, Path(sys.argv[2]), int(instance), expected=pending)
+                result = connect(address, Path(sys.argv[2]), int(instance), expected=pending)
+                if isinstance(result, subprocess.Popen):
+                    result.wait()
+                    raise RuntimeError("Tailscale daemon exited")
+                pending = result
             except (ConnectionRefusedError, TimeoutError):
                 continue
     else:
