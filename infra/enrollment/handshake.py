@@ -138,6 +138,9 @@ if __name__ == "__main__":
     if sys.argv[1] == "controller":
         listen(Path(os.environ["CREDENTIALS_DIRECTORY"]), Path(os.environ["STATE_DIRECTORY"]), address)
     elif sys.argv[1] == "client":
+        route, = json.loads(run("ip", "-j", "-4", "route", "get", address))
+        require(route.get("prefsrc") == "10.247.93.3" and route.get("gateway") == "10.247.93.1",
+                "Private enrollment route unavailable")
         instance = run("curl", "--noproxy", "*", "-fsS", "--max-time", "5",
                        "http://169.254.169.254/hetzner/v1/metadata/instance-id")
         connect(address, Path(sys.argv[2]), int(instance))

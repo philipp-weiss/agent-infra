@@ -1,4 +1,5 @@
 """Offline publication tests. No cloud API, SSH connection or block devices."""
+from concurrent.futures import ThreadPoolExecutor
 import io
 from pathlib import Path
 import tempfile
@@ -105,6 +106,100 @@ class Publication(unittest.TestCase):
                 else:
                     p.validate(*args)
                     self.assertEqual(args[-1]["status"], "passed")
+
+    def run_trial(self, failure=None):
+        self.ids["network"] = 7
+        self.builder["image"] = {"id": 6}
+        meta = dict(snapshot=6, candidate="img-" + "f"*16, enrollment="enroll-" + "b"*32)
+
+        def cloud(kind, cmd, *args, output=False):
+            if (kind, cmd) == ("image", "describe"):
+                return dict(id=6, type="snapshot", status="available", architecture="x86",
+                            labels={"import-job": meta["candidate"]})
+            if cmd == "attach-to-network" and args[-1] == 1:
+                self.ctrl["private_net"] = [dict(network=7)]
+            if cmd == "detach-from-network":
+                self.ctrl["private_net"] = []
+            obj = self.cloud(kind, cmd, *args, output=output)
+            if cmd == "describe" and obj is not self.ctrl:
+                obj["labels"]["enroll-job"] = meta["enrollment"]
+            return obj
+
+        with patch.object(p, "read", return_value="1"), patch.object(p, "wait_private_route"), \
+                patch.object(p, "request_gate", side_effect=failure) as gate:
+            p.trial(cloud, meta, JOB, self.record)
+            gate.assert_called_once_with(dict(server=5, network=7, firewall=3))
+
+    def test_private_trial(self):
+        self.run_trial()
+        self.assertEqual(self.record["status"], "passed")
+        self.assertEqual(self.record["cleanup"], "verified")
+        self.assertEqual(self.ctrl["private_net"], [])
+        self.assertFalse(any(e[1] in ("enable-rescue", "add-rule") for e in self.events))
+        self.assertEqual([e[0] for e in self.events if e[1] == "delete"],
+                         ["server", "network", "firewall"])
+
+    def test_private_trial_handshake_failure(self):
+        with self.assertRaisesRegex(RuntimeError, "no proof"):
+            self.run_trial(RuntimeError("no proof"))
+        self.assertEqual(self.record["cleanup"], "verified")
+        self.assertNotIn("status", self.record)
+        self.assertIn(("server", "delete", 5), self.events)
+        self.assertIn(("server", "detach-from-network", "--network", 7, 1), self.events)
+
+    def test_private_trial_rejects_open_firewall(self):
+        self.rules.append(dict(direction="in"))
+        with self.assertRaisesRegex(RuntimeError, "Unexpected clone"):
+            self.run_trial()
+        self.assertNotIn(("server", "poweron", 5), self.events)
+        self.assertEqual(self.record["cleanup"], "verified")
+
+    def test_trial_socket(self):
+        ids = dict(server=5, network=7, firewall=3)
+        meta = dict(snapshot=6, enrollment="enroll-" + "b"*32)
+        with tempfile.TemporaryDirectory() as tmp, ThreadPoolExecutor(1) as pool, \
+                patch.object(p, "TRIAL", Path(tmp) / "trial"), \
+                patch.object(p.pwd, "getpwnam", return_value=Mock(pw_uid=p.os.getuid())), \
+                patch.object(p.sp, "Popen") as start, patch.object(p, "run_gate") as gate:
+            worker = start.return_value.__enter__.return_value
+            worker.poll.return_value = None
+            client = None
+            def connect():
+                nonlocal client
+                client = pool.submit(p.request_gate, ids)
+                return worker
+            start.return_value.__enter__.side_effect = connect
+            worker.wait.return_value = 0
+            p.coordinate(meta)
+            client.result(timeout=5)
+            gate.assert_called_once_with(meta, ids)
+            self.assertFalse(p.TRIAL.exists())
+
+    def test_trial_requires_current_image(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(p, "INVENTORY", Path(tmp)):
+            data = dict(META, job=JOB, snapshot=6, status="candidate", cleanup="verified")
+            (Path(tmp) / (JOB + ".json")).write_text(p.json.dumps(data))
+            with self.assertRaisesRegex(RuntimeError, "deployed revision"):
+                p.candidate_meta(JOB, "b"*40, enrollment=True)
+            self.assertEqual(p.candidate_meta(JOB, META["revision"], enrollment=True)["snapshot"], 6)
+
+    def test_matching_receipts_required(self):
+        request = dict(job="enroll-" + "b"*32, server=5, network=7, firewall=3, snapshot=6, expires=60)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for service in ("sandbox-gate", "sandbox-bootstrap"):
+                (root / service).mkdir()
+            filename = request["job"] + ".json"
+            (root / "sandbox-gate" / filename).write_text(p.json.dumps(request))
+            proof = root / "sandbox-bootstrap" / filename
+            receipt = dict(job=dict(job=request["job"], server=5, expires=60, interface="enp7s0",
+                                    peer=p.PEER), keys=dict(age="age1pq1test", ssh="ssh-mldsa44-ed25519 test"))
+            proof.write_text(p.json.dumps(receipt))
+            p.verify_receipts(request, root)
+            receipt["job"]["server"] = 9
+            proof.write_text(p.json.dumps(receipt))
+            with self.assertRaisesRegex(RuntimeError, "receipts disagree"):
+                p.verify_receipts(request, root)
 
     def test_controller_only(self):
         with patch.object(p.socket, "gethostname", return_value="wsl"):

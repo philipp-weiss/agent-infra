@@ -189,27 +189,53 @@ nix flake check
 Review the controller ciphertexts under `secrets/rekeyed/control-01/`
 before staging. Neither enrollment role is activated by adding secrets.
 
+## Test private enrollment on a disposable clone
+
+The base image includes the [enrollment client](../modules/enrollment.nix).
+The controller has an on-demand listener and firewall service. Neither
+starts at boot. Both roles pin the same public certificate. The client
+requires the private route to 10.247.93.2 through 10.247.93.1 before TLS.
+No SSH or Headscale login is enabled by this test.
+
+Before deployment verify that the controller's public and management
+interfaces are distinct from the reserved private interface below. Deploy
+the controller and publish a fresh candidate from the same commit. Use
+the publication job ID in `job`. From the controller admin shell run
+
+```bash
+sudo sandbox-image --test-enrollment "$job"
+```
+
+Check the proposed snapshot before typing `enroll-test`. Keep the shell
+open. The trial creates and deletes one billable CX23, an empty inbound
+firewall and a private network attached temporarily to the controller.
+It preserves the snapshot. Follow the three services in a second shell.
+
+```bash
+sudo journalctl -f -u image-publish -u sandbox-gate -u sandbox-bootstrap
+```
+
+The publisher verifies the controller NIC before attaching the stopped
+clone. It sends resource IDs to the admin process over a restricted local
+socket. The admin process starts the gate and compares both receipts.
+The publisher waits up to six minutes for the reply, then cleans up on
+success or failure. Look for `Private enrollment and cleanup passed`.
+If interrupted, audit the **new** img- job ID with `sudo sandbox-image
+--audit "$test_job"` and check the controller attachment before retrying.
+A clean audit covers labeled temporary resources only.
+
 ## Bootstrap identity exchange
 
-The optional [enrollment module](../modules/enrollment.nix) implements
-the identity exchange in step 3 below. Both deployed roles remain disabled.
 Run `nix build --no-link .#checks.x86_64-linux.enrollment` for the
 loopback TLS test with disposable keys.
 
-- Set `agentEnrollment.role` to `client` on the base image or `controller`
-  on control-01 only after the network and credential setup is ready.
-  Both roles need the same public PEM certificate in
-  `agentEnrollment.certificate`, with IP SAN 10.247.93.2. The client
-  verifies TLS 1.3 and pins that exact certificate. Rotation requires
-  updating the image. Provision the controller key through YubiKey-backed
-  agenix-rekey as `/run/agenix/enrollment-tls`.
 - Reserve `enp7s0` for the controller's temporary NIC. Verify this name
   before enabling the role. Its NixOS firewall drops incoming traffic on
   that interface except DHCP replies and the time-limited enrollment rule.
   The gate assumes the controller uses the dual-stack iptables firewall.
   Provision a separate read-only project token through agenix-rekey at
   `/run/agenix/enrollment-inventory`. Only the gate receives this credential.
-- The future provisioning coordinator must serialize jobs and prepare a
+- The disposable test serializes jobs and prepares a
   dedicated cloud network (10.247.93.0/24), a clone with an empty public
   firewall and the controller attachment. Label the network, firewall
   and clone with `enroll-job` equal to the job ID. Check the planned and

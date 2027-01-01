@@ -111,6 +111,7 @@ in
       path = [
         pkgs.age
         pkgs.openssh
+        pkgs.iproute2
         pkgs.curl
       ];
       after = [ "network-online.target" ] ++ lib.optional (!controller) "sandbox-identity.service";
@@ -133,6 +134,7 @@ in
           ];
         }
         // lib.optionalAttrs (!controller) {
+          RestrictAddressFamilies = common.RestrictAddressFamilies ++ [ "AF_NETLINK" ];
           Restart = "on-failure";
           RestartSec = "10s";
         };

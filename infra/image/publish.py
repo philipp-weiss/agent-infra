@@ -7,6 +7,7 @@ import ipaddress
 import json
 import os
 from pathlib import Path
+import pwd
 import re
 import secrets
 import select
@@ -231,12 +232,16 @@ def boot_test(call, vm, job, destination):
     raise RuntimeError("Clone did not shut down")
 
 
-def validate(call, meta, job, record):
+def check_candidate(call, meta):
     image = describe(call, "image", meta["snapshot"])
     require(image["id"] == meta["snapshot"] and image["type"] == "snapshot"
             and image["labels"].get("import-job") == meta["candidate"]
             and image["status"] == "available" and image["architecture"] == "x86",
             "Candidate snapshot mismatch")
+
+
+def validate(call, meta, job, record):
+    check_candidate(call, meta)
     results = record["clones"] = []
     for _ in range(2):
         results.append(publish(call, None, meta, job, record, inspect=True))
@@ -246,8 +251,7 @@ def validate(call, meta, job, record):
     progress("Both clones passed with distinct identities")
 
 
-def publish(call, raw, meta, job, record, *, inspect=False):
-    label = "import-job=" + job
+def isolated_controller(call):
     ctrl = describe(call, "server", "control-01")
     require(ctrl["name"] == "control-01" and ctrl["status"] == "running"
             and not ctrl["private_net"], "Expected an isolated, running controller")
@@ -255,6 +259,140 @@ def publish(call, raw, meta, job, record, *, inspect=False):
     local_id = read("curl", "--noproxy", "*", "-fsS", "--max-time", "5",
                     "http://169.254.169.254/hetzner/v1/metadata/instance-id")
     require(str(cid) == local_id, "Controller does not match local instance ID")
+    return ctrl
+
+
+TRIAL = Path("/run/sandbox-enrollment")
+LOCAL = "10.247.93.2"
+PEER = "10.247.93.3"
+
+
+def wait_private_route(control, network):
+    link, = control["private_net"]
+    require(link["network"] == network and link["ip"] == LOCAL and not link["alias_ips"],
+            "Unexpected controller attachment")
+    for _ in range(30):
+        route, = json.loads(read("ip", "-j", "-4", "route", "get", PEER))
+        if route["dev"] == "enp7s0" and route.get("prefsrc") == LOCAL:
+            require(Path("/sys/class/net/enp7s0/address").read_text().strip().lower()
+                    == link["mac_address"].lower(), "Controller MAC mismatch")
+            return
+        time.sleep(1)
+    raise RuntimeError("Private NIC not ready. Refusing to attach clone")
+
+
+def request_gate(ids):
+    with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as conn:
+        conn.settimeout(360)
+        conn.connect(str(TRIAL / "gate.sock"))
+        conn.sendall(json.dumps(ids).encode())
+        require(conn.recv(32) == b"verified", "Enrollment failed. Check sandbox-gate.service")
+
+
+def trial(call, meta, job, record):
+    check_candidate(call, meta)
+    cid = isolated_controller(call)["id"]
+    label = "enroll-job=" + meta["enrollment"]
+    with ExitStack() as stack:
+        stack.callback(audit, call, job, record)
+
+        def create(kind, *args):
+            call(kind, "create", "--name", job, "--label", "import-job=" + job,
+                 "--label", label, *args)
+            obj = owned(call, kind, job, job)
+            ref = obj["id"]
+            require(kind != "server" or ref != cid, "Refusing controller as trial")
+            stack.callback(delete_owned, call, kind, ref, job)
+            require(obj["labels"].get("enroll-job") == meta["enrollment"], "Trial label mismatch")
+            progress(f"Trial {kind} {ref}")
+            return ref
+
+        fw = create("firewall")
+        net = create("network", "--ip-range", "10.247.93.0/24")
+        call("network", "add-subnet", "--type", "cloud", "--network-zone", "eu-central",
+             "--ip-range", "10.247.93.0/24", net)
+
+        def detach():
+            owned(call, "network", net, job)
+            if any(link["network"] == net for link in describe(call, "server", cid)["private_net"]):
+                call("server", "detach-from-network", "--network", net, cid)
+
+        stack.callback(detach)
+        call("server", "attach-to-network", "--network", net, "--ip", LOCAL, cid)
+        wait_private_route(describe(call, "server", cid), net)
+        vm = create("server", "--type", "cx23", "--location", "fsn1", "--image", meta["snapshot"],
+                    "--firewall", fw, "--start-after-create=false")
+        clone = owned(call, "server", vm, job)
+        require(clone["image"]["id"] == meta["snapshot"] and clone["status"] == "off"
+                and not clone["rescue_enabled"] and not clone["private_net"] and not clone["volumes"]
+                and clone["public_net"]["firewalls"] == [{"id": fw, "status": "applied"}]
+                and not owned(call, "firewall", fw, job)["rules"], "Unexpected clone or firewall")
+        call("server", "attach-to-network", "--network", net, "--ip", PEER, vm)
+        call("server", "poweron", vm)
+        record["trial"] = dict(server=vm, network=net, firewall=fw)
+        progress(f"Waiting for private enrollment {meta['enrollment']}")
+        request_gate(record["trial"])
+    record["status"] = "passed"
+    progress("Private enrollment and cleanup passed")
+
+
+def verify_receipts(request, state=Path("/var/lib")):
+    name = request["job"] + ".json"
+    verified = json.loads((state / "sandbox-gate" / name).read_text())
+    receipt = json.loads((state / "sandbox-bootstrap" / name).read_text())
+    expected = {key: request[key] for key in ("job", "server", "expires")}
+    require(verified == request and receipt["job"] == dict(expected, interface="enp7s0", peer=PEER),
+            "Enrollment receipts disagree")
+    require(receipt["keys"]["age"].startswith("age1pq1") and
+            receipt["keys"]["ssh"].startswith("ssh-mldsa44-ed25519 "), "Missing public identities")
+
+
+def run_gate(meta, ids):
+    require(set(ids) == {"server", "network", "firewall"} and
+            all(type(value) is int and value > 0 for value in ids.values()), "Invalid trial IDs")
+    request = dict(ids, job=meta["enrollment"], snapshot=meta["snapshot"], expires=int(time.time()) + 300)
+    path = TRIAL / "request.json"
+    with path.open("x") as f:
+        json.dump(request, f)
+    try:
+        sp.run(["systemctl", "start", "sandbox-gate.service"], check=True, timeout=345)
+        verify_receipts(request)
+    finally:
+        path.unlink(missing_ok=True)
+
+
+def coordinate(meta):
+    # One admin-approved exchange. Only the publisher can connect to this socket.
+    uid = pwd.getpwnam("image-publish").pw_uid
+    TRIAL.mkdir(mode=0o711)
+    try:
+        TRIAL.chmod(0o711)
+        path = TRIAL / "gate.sock"
+        with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as listener:
+            listener.bind(str(path))
+            os.chown(path, uid, -1)
+            listener.listen(1)
+            with sp.Popen(["systemctl", "start", "image-publish.service"]) as worker:
+                while worker.poll() is None:
+                    if select.select([listener], [], [], 1)[0]:
+                        conn, _ = listener.accept()
+                        with conn:
+                            conn.settimeout(10)
+                            run_gate(meta, json.loads(conn.recv(1024)))
+                            conn.sendall(b"verified")
+                        break
+                else:
+                    raise RuntimeError("Publisher exited before enrollment")
+                require(worker.wait() == 0, "Enrollment worker failed")
+    finally:
+        (TRIAL / "gate.sock").unlink(missing_ok=True)
+        TRIAL.rmdir()
+
+
+def publish(call, raw, meta, job, record, *, inspect=False):
+    label = "import-job=" + job
+    ctrl = isolated_controller(call)
+    cid = ctrl["id"]
     source = ipv4(ctrl)
     with ExitStack() as stack:
         stack.callback(audit, call, job, record)
@@ -347,7 +485,9 @@ def publish_worker(revision, credentials):
     try:
         with tempfile.TemporaryDirectory() as tmp:
             call = cloud_cli(token, Path(tmp) / "cli.toml")
-            if "candidate" in meta:
+            if "enrollment" in meta:
+                trial(call, meta, job, record)
+            elif "candidate" in meta:
                 validate(call, meta, job, record)
             else:
                 publish(call, raw, meta, job, record)
@@ -355,20 +495,28 @@ def publish_worker(revision, credentials):
         path.write_text(json.dumps(record, indent=2))
 
 
-def candidate_meta(candidate, revision):
+def candidate_meta(candidate, revision, enrollment=False):
     require(re.fullmatch(r"img-[0-9a-f]{16}", candidate), "Invalid candidate job")
     data = json.loads((INVENTORY / (candidate + ".json")).read_text())
     require(data["job"] == candidate and data["status"] == "candidate"
             and data["cleanup"] == "verified" and type(data["snapshot"]) is int
             and data["snapshot"] > 0 and re.fullmatch(r"[a-f0-9]{40}", revision),
             "Expected a clean candidate and deployed revision")
+    if enrollment:
+        require(data["revision"] == revision, "Publish a candidate from the deployed revision first")
+        return dict(candidate=candidate, snapshot=data["snapshot"], revision=revision,
+                    enrollment="enroll-" + secrets.token_hex(16))
     return dict(candidate=candidate, snapshot=data["snapshot"], revision=revision,
                 bytes=data["bytes"], sha256=data["sha256"])
 
 
 def approve(meta):
     job = "img-" + secrets.token_hex(8)
-    if "candidate" in meta:
+    if "enrollment" in meta:
+        action = "enroll-test"
+        print(f"{job}: attach control-01 to a temporary network, create and delete one "
+              f"billable CX23 in fsn1 from snapshot {meta['snapshot']}, test private identity proof.")
+    elif "candidate" in meta:
         action = "test"
         print(f"{job}: create and delete two billable CX23 clones of snapshot "
               f"{meta['snapshot']} in fsn1, SSH allowed only from control-01 IPv4.")
@@ -381,7 +529,10 @@ def approve(meta):
         json.dump(dict(job=job, meta=meta), f)
     try:
         progress("Follow with sudo journalctl -fu image-publish.service")
-        sp.run(["systemctl", "start", "image-publish.service"], check=True)
+        if "enrollment" in meta:
+            coordinate(meta)
+        else:
+            sp.run(["systemctl", "start", "image-publish.service"], check=True)
     finally:
         APPROVAL.unlink(missing_ok=True)
         print(f"Check {INVENTORY}/{job}.json and remaining resources tagged import-job={job}")
@@ -391,6 +542,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--apply", action="store_true", help="create billable cloud resources")
+    mode.add_argument("--test-enrollment", metavar="JOB", help="test private enrollment on one billable clone")
     mode.add_argument("--test", metavar="JOB", help="validate a candidate using two billable clones")
     mode.add_argument("--audit", metavar="JOB", help="list temporary resources for a job")
     mode.add_argument("--audit-worker", help=argparse.SUPPRESS)
@@ -429,7 +581,7 @@ def main():
             check_token(TOKEN)
         print(json.dumps(dict(**capacity(), revision=revision, credential=TOKEN.exists()), indent=2))
         return
-    if args.apply or args.test is not None:
+    if args.apply or args.test is not None or args.test_enrollment is not None:
         require(TOKEN.exists(), "Provision image-publisher-token via agenix-rekey first")
         check_token(TOKEN)
         require(sys.stdin.isatty(), "Publication requires an interactive terminal")
@@ -438,6 +590,10 @@ def main():
         for unit in ("image-build", "image-publish"):
             state = read("systemctl", "show", "-p", "ActiveState", "--value", unit)
             require(state in ("inactive", "failed"), f"{unit} is busy")
+        if args.test_enrollment is not None:
+            for name in ("enrollment-tls", "enrollment-inventory"):
+                check_token(TOKEN.parent / name)
+            return approve(candidate_meta(args.test_enrollment, revision, enrollment=True))
         if args.test is not None:
             return approve(candidate_meta(args.test, revision))
         if WORK.exists():

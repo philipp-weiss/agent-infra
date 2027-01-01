@@ -185,36 +185,21 @@
       checks.${system} = {
         enrollment =
           let
-            enrollmentHost =
-              role:
-              (nixpkgs.lib.nixosSystem {
-                inherit system;
-                modules = [
-                  ./modules/enrollment.nix
-                  {
-                    networking.hostName = if role == "controller" then "control-01" else "sandbox-base";
-                    agentEnrollment = {
-                      inherit role;
-                      certificate = ./hosts/control-01/enrollment.crt;
-                    };
-                    system.stateVersion = "26.11";
-                  }
-                ];
-              }).config;
-            service = role: (enrollmentHost role).systemd.services.sandbox-bootstrap;
-            gate = (enrollmentHost "controller").systemd.services.sandbox-gate;
+            controller = self.nixosConfigurations.control-01.config;
+            client = imageHost.config;
+            listener = controller.systemd.services.sandbox-bootstrap;
+            gate = controller.systemd.services.sandbox-gate;
             inventoryToken = "token:/run/agenix/enrollment-inventory";
           in
-          assert (service "controller").wantedBy == [ ];
-          assert (service "controller").serviceConfig.DynamicUser;
-          assert !(builtins.elem inventoryToken (service "controller").serviceConfig.LoadCredential);
+          assert listener.wantedBy == [ ];
+          assert listener.serviceConfig.DynamicUser;
+          assert !(builtins.elem inventoryToken listener.serviceConfig.LoadCredential);
           assert gate.wantedBy == [ ];
           assert builtins.elem inventoryToken gate.serviceConfig.LoadCredential;
-          assert !(self.nixosConfigurations.control-01.config.systemd.services ? sandbox-gate);
-          assert !((enrollmentHost "client").systemd.services ? sandbox-gate);
-          assert builtins.elem "sandbox-identity.service" (service "client").requires;
-          assert !(imageHost.config.systemd.services ? sandbox-bootstrap);
-          assert !(self.nixosConfigurations.control-01.config.systemd.services ? sandbox-bootstrap);
+          assert controller.agentEnrollment.certificate == client.agentEnrollment.certificate;
+          assert !(client.systemd.services ? sandbox-gate);
+          assert builtins.elem "sandbox-identity.service" client.systemd.services.sandbox-bootstrap.requires;
+          assert !(self.nixosConfigurations.sandbox-01.config.systemd.services ? sandbox-bootstrap);
           pkgs.runCommand "check-enrollment"
             {
               nativeBuildInputs = [

@@ -65,6 +65,10 @@ in
         owner = "root";
         mode = "0400";
       };
+  agentEnrollment = {
+    role = "controller";
+    certificate = ./enrollment.crt;
+  };
   controlManagement = {
     enable = true;
     workstationPublicKey = lib.trim (builtins.readFile ./workstation-wireguard.pub);

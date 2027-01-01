@@ -1,6 +1,10 @@
 { pkgs, ... }:
 {
   imports = [ ./sandbox-platform.nix ];
+  agentEnrollment = {
+    role = "client";
+    certificate = ../hosts/control-01/enrollment.crt;
+  };
   networking.hostName = "sandbox-base";
 
   systemd.services.sandbox-identity = {
