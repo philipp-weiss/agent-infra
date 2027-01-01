@@ -87,6 +87,7 @@
         modules = [
           sandbox
           projectSecrets
+          ./modules/enrollment.nix
           ./modules/sandbox-image.nix
         ];
       };
@@ -114,6 +115,7 @@
         sandbox-identity = import ./packages/sandbox-identity.nix { inherit pkgs; };
       };
       nixosModules.sandbox = sandbox;
+      nixosModules.enrollment = ./modules/enrollment.nix;
       nixosConfigurations.control-01 = nixpkgs.lib.nixosSystem {
         inherit system;
         modules = [
@@ -121,6 +123,7 @@
           agenix.nixosModules.default
           agenix-rekey.nixosModules.default
           projectSecrets
+          ./modules/enrollment.nix
           ./modules/control-management.nix
           ./hosts/control-01
           { _module.args.imagePublisher = publisher; }
@@ -172,12 +175,60 @@
             pkgs.git
             pkgs.hcloud
             pkgs.nixfmt
+            pkgs.openssl
+            pkgs.python3
             pkgs.opentofu
           ];
         };
 
       };
       checks.${system} = {
+        enrollment =
+          let
+            enrollmentHost =
+              role:
+              (nixpkgs.lib.nixosSystem {
+                inherit system;
+                modules = [
+                  ./modules/enrollment.nix
+                  {
+                    networking.hostName = if role == "controller" then "control-01" else "sandbox-base";
+                    agentEnrollment = {
+                      inherit role;
+                      certificate = ./hosts/control-01/enrollment.crt;
+                    };
+                    system.stateVersion = "26.11";
+                  }
+                ];
+              }).config;
+            service = role: (enrollmentHost role).systemd.services.sandbox-bootstrap;
+            gate = (enrollmentHost "controller").systemd.services.sandbox-gate;
+            inventoryToken = "token:/run/agenix/enrollment-inventory";
+          in
+          assert (service "controller").wantedBy == [ ];
+          assert (service "controller").serviceConfig.DynamicUser;
+          assert !(builtins.elem inventoryToken (service "controller").serviceConfig.LoadCredential);
+          assert gate.wantedBy == [ ];
+          assert builtins.elem inventoryToken gate.serviceConfig.LoadCredential;
+          assert !(self.nixosConfigurations.control-01.config.systemd.services ? sandbox-gate);
+          assert !((enrollmentHost "client").systemd.services ? sandbox-gate);
+          assert builtins.elem "sandbox-identity.service" (service "client").requires;
+          assert !(imageHost.config.systemd.services ? sandbox-bootstrap);
+          assert !(self.nixosConfigurations.control-01.config.systemd.services ? sandbox-bootstrap);
+          pkgs.runCommand "check-enrollment"
+            {
+              nativeBuildInputs = [
+                pkgs.python3
+                pkgs.openssh
+                pkgs.age
+                pkgs.openssl
+              ];
+            }
+            ''
+              python3 -B ${./infra/enrollment}/test_handshake.py
+              python3 -B ${./infra/enrollment}/test_gate.py
+              touch "$out"
+            '';
         image-publication =
           pkgs.runCommand "check-image-publication"
             {
@@ -462,7 +513,7 @@
           '';
 
         format = pkgs.runCommand "check-nix-format" { } ''
-          ${pkgs.nixfmt}/bin/nixfmt --check ${./packages/sandbox.nix} ${./packages/sandbox-identity.nix} ${./packages/sandbox-disk.nix} ${./flake.nix} ${./modules/sandbox.nix} ${./modules/sandbox-image.nix} ${./modules/sandbox-platform.nix} ${./modules/ssh.nix} ${./modules/ssh-policy.nix} ${./modules/agent-network.nix} ${./modules/control-management.nix} ${./hosts/sandbox-01/default.nix} ${./modules/disk.nix} ${./modules/hetzner.nix} ${./hosts/control-01/default.nix}
+          ${pkgs.nixfmt}/bin/nixfmt --check ${./packages/sandbox.nix} ${./packages/sandbox-identity.nix} ${./packages/sandbox-disk.nix} ${./flake.nix} ${./modules/sandbox.nix} ${./modules/enrollment.nix} ${./modules/sandbox-image.nix} ${./modules/sandbox-platform.nix} ${./modules/ssh.nix} ${./modules/ssh-policy.nix} ${./modules/agent-network.nix} ${./modules/control-management.nix} ${./hosts/sandbox-01/default.nix} ${./modules/disk.nix} ${./modules/hetzner.nix} ${./hosts/control-01/default.nix}
           touch "$out"
         '';
       };

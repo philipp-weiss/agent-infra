@@ -6,8 +6,8 @@ umask 077
 cd "$(dirname "$0")/.."
 unset HCLOUD_TOKEN TF_LOG TF_LOG_PATH TF_LOG_PROVIDER TF_LOG_CORE
 case ${1:-} in
-  store|store-publisher|verify|isos|plan|apply) ;;
-  *) echo "Usage: $0 store|store-publisher|verify|isos|plan|apply" >&2; exit 2 ;;
+  store|store-publisher|store-inventory|enrollment-cert|verify|isos|plan|apply) ;;
+  *) echo "Usage: $0 store|store-publisher|store-inventory|enrollment-cert|verify|isos|plan|apply" >&2; exit 2 ;;
 esac
 [[ $# == 1 ]] || { echo "Never pass the token as an argument." >&2; exit 2; }
 if [[ ${CONTROL_TOKEN_SHELL:-} != 1 ]]; then
@@ -17,6 +17,9 @@ if [[ $1 == apply && ! -t 0 ]]; then
   echo "Apply requires an interactive terminal." >&2
   exit 2
 fi
+if [[ $1 == enrollment-cert ]]; then
+  exec python3 -I -B infra/enrollment/certificate.py
+fi
 file=private/hetzner-control.age
 valid() {
   [[ -n $1 && $1 != *[[:space:]]* ]] || {
@@ -24,11 +27,14 @@ valid() {
     return 1
   }
 }
-if [[ $1 == store || $1 == store-publisher ]]; then
+if [[ $1 == store || $1 == store-publisher || $1 == store-inventory ]]; then
   prompt="Hetzner agent-infra API token"
   if [[ $1 == store-publisher ]]; then
     file=secrets/image-publisher-token.age
     prompt="Dedicated control-01 image publisher token"
+  elif [[ $1 == store-inventory ]]; then
+    file=secrets/enrollment-inventory.age
+    prompt="Dedicated control-01 read-only enrollment token"
   fi
   mkdir -p private
   [[ ! -e $file ]] || { echo "Token already stored. Refusing to overwrite." >&2; exit 1; }

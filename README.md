@@ -30,6 +30,12 @@ private keys, personal memory and OpenTofu state outside the checkout.
 
 ## Management host
 
+From WSL, run `./scripts/deploy-control` to switch to the exact commit shared
+by local HEAD and GitHub main. It rejects tracked edits, opens WireGuard if
+needed and closes only a tunnel it started. It checks failed units, Headscale,
+Caddy, the publisher revision and credential, and public HTTPS health.
+A failed check after activation does not automatically roll back.
+
 `control-01` is the permanent Headscale coordinator and management host.
 It installs the `sandbox` CLI. Try the same commands locally from this checkout.
 

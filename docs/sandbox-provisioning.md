@@ -1,6 +1,8 @@
 # Sandbox provisioning design
 
-Image publication runs on `control-01`. Publication has passed a cloud trial. Clone validation awaits its first live run. Project creation below is still a proposal. The controller coordinates
+Image publication runs on `control-01`. Publication and two-clone
+validation passed a cloud trial. Project creation remains a proposal.
+The controller coordinates
 jobs and WSL authorizes them with the YubiKey. No personal SSH agent,
 Hetzner token or Headscale admin credential enters a sandbox.
 
@@ -162,6 +164,77 @@ run the tools or prove SSH isolation from every network. The test job
 record is separate from the candidate. After an interruption or failure,
 run `sudo sandbox-image --audit "$test_job"` with the new ID and review
 any remaining resources before retrying.
+
+## Enrollment credentials
+
+On WSL, `./scripts/control-token enrollment-cert` generates a 365-day
+ML-DSA-65 certificate for the private address, tests a TLS 1.3 handshake
+and encrypts its private key from memory to the master recipient. It
+refuses replacement. Review `hosts/control-01/enrollment.crt` and
+`secrets/enrollment-tls.age`. Plan rotation and image replacement before
+expiry. No private key belongs in the image.
+
+Create a separate **Read** token named `control-01-enrollment-inventory`
+in the dedicated Hetzner project. Run `./scripts/control-token store-inventory`
+and enter it at the hidden prompt. Clear the clipboard. The helper checks
+the encrypted file format. Verify the permission in Hetzner separately.
+Review both master envelopes before running these commands from WSL.
+
+```bash
+git add -N secrets/enrollment-tls.age secrets/enrollment-inventory.age
+nix develop -c agenix rekey -a
+nix flake check
+```
+
+Review the controller ciphertexts under `secrets/rekeyed/control-01/`
+before staging. Neither enrollment role is activated by adding secrets.
+
+## Bootstrap identity exchange
+
+The optional [enrollment module](../modules/enrollment.nix) implements
+the identity exchange in step 3 below. Both deployed roles remain disabled.
+Run `nix build --no-link .#checks.x86_64-linux.enrollment` for the
+loopback TLS test with disposable keys.
+
+- Set `agentEnrollment.role` to `client` on the base image or `controller`
+  on control-01 only after the network and credential setup is ready.
+  Both roles need the same public PEM certificate in
+  `agentEnrollment.certificate`, with IP SAN 10.247.93.2. The client
+  verifies TLS 1.3 and pins that exact certificate. Rotation requires
+  updating the image. Provision the controller key through YubiKey-backed
+  agenix-rekey as `/run/agenix/enrollment-tls`.
+- Reserve `enp7s0` for the controller's temporary NIC. Verify this name
+  before enabling the role. Its NixOS firewall drops incoming traffic on
+  that interface except DHCP replies and the time-limited enrollment rule.
+  The gate assumes the controller uses the dual-stack iptables firewall.
+  Provision a separate read-only project token through agenix-rekey at
+  `/run/agenix/enrollment-inventory`. Only the gate receives this credential.
+- The future provisioning coordinator must serialize jobs and prepare a
+  dedicated cloud network (10.247.93.0/24), a clone with an empty public
+  firewall and the controller attachment. Label the network, firewall
+  and clone with `enroll-job` equal to the job ID. Check the planned and
+  actual NIC before attaching the untrusted guest.
+- Write a root-only `/run/sandbox-enrollment/request.json` with exactly
+  `job` (enroll- followed by 32 random lowercase hexadecimal digits),
+  `server`, `network`, `firewall`, `snapshot` (positive numeric IDs) and
+  `expires` (Unix seconds, at most five minutes ahead). The snapshot ID
+  must come from the approved release inventory.
+- Start `sandbox-gate.service`. It checks Hetzner inventory, the local
+  instance ID, private NIC MAC and route. It temporarily permits only
+  TCP from 10.247.93.3 to 10.247.93.2 port 8443 on the reserved NIC.
+  It passes a restricted pending job to `sandbox-bootstrap.service`.
+  The listener accepts one connection. The clone checks its metadata ID,
+  decrypts a random age challenge and signs the job, identities and
+  challenge with the hybrid SSH host key.
+- The gate removes the exception and rechecks the network before recording
+  success. The rule has a kernel time limit and a systemd stop hook.
+  Require matching job files in both `/var/lib/sandbox-bootstrap/` (public
+  identities) and `/var/lib/sandbox-gate/` (verified request). Treat either
+  file alone as incomplete. Reconcile interrupted jobs before retrying.
+  Neither file grants access or establishes continuous network integrity.
+- The offline tests exercise TLS on loopback and simulate provider data,
+  firewall commands and service startup. Live networking, YubiKey approval,
+  configuration delivery, resource creation and teardown remain pending.
 
 ## Create one project
 

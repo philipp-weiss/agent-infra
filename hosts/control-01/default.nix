@@ -53,6 +53,18 @@ in
         owner = "root";
         mode = "0400";
       };
+  age.secrets.enrollment-tls = lib.mkIf (builtins.pathExists ../../secrets/enrollment-tls.age) {
+    rekeyFile = ../../secrets/enrollment-tls.age;
+    owner = "root";
+    mode = "0400";
+  };
+  age.secrets.enrollment-inventory =
+    lib.mkIf (builtins.pathExists ../../secrets/enrollment-inventory.age)
+      {
+        rekeyFile = ../../secrets/enrollment-inventory.age;
+        owner = "root";
+        mode = "0400";
+      };
   controlManagement = {
     enable = true;
     workstationPublicKey = lib.trim (builtins.readFile ./workstation-wireguard.pub);

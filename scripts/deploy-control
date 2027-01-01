@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+# Deploy only the exact revision shared by this checkout and public main.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+if (( $# )); then echo "Usage: $0" >&2; exit 2; fi
+revision=$(git rev-parse --verify HEAD)
+remote=$(git ls-remote --exit-code https://github.com/philipp-weiss/agent-infra.git refs/heads/main)
+if [[ ! $revision =~ ^[0-9a-f]{40}$ || $revision != "${remote%%[[:space:]]*}" ]]; then
+  echo "Local HEAD differs from GitHub main. Sync before deploying." >&2
+  exit 1
+fi
+changes=$(git status --porcelain --untracked-files=no)
+if [[ -n $changes ]]; then
+  echo "Tracked changes would be omitted. Commit and push or stash first." >&2
+  exit 1
+fi
+if ! ip link show wg-admin >/dev/null 2>&1; then
+  ./scripts/control-wg up
+  trap './scripts/control-wg down' EXIT
+fi
+echo "Deploying $revision to control-01"
+./agent-ssh control "bash -se -- $revision" <<'REMOTE'
+set -uo pipefail
+[[ $(hostname) == control-01 ]] || exit 1
+sudo -n nixos-rebuild switch --flake "github:philipp-weiss/agent-infra/$1#control-01"
+echo "Checking activated system"
+failed=$(systemctl --failed --no-legend --no-pager)
+if [[ -n $failed ]]; then echo "$failed" >&2; exit 1; fi
+for unit in headscale headscale-users caddy; do
+  systemctl is-active --quiet "$unit" || { echo "$unit inactive" >&2; exit 1; }
+done
+report=$(sudo -n sandbox-image --check)
+echo "$report"
+grep -Eq "\"revision\":[[:space:]]*\"$1\"" <<< "$report"
+grep -Eq '"credential":[[:space:]]*true' <<< "$report"
+REMOTE
+curl -fsS --max-time 10 --retry 3 https://headscale.pweiss.org/health |
+  grep -Eq '"status":[[:space:]]*"pass"'
+echo "control-01 healthy at $revision"
