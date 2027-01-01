@@ -403,11 +403,30 @@ def destroy_cloud(call, t):
     require(not current, "Project resources remain")
 
 
-def manage_project(name, destroy, revision):
+def ssh_info(item, root=Path("/var/lib")):
+    require(item["status"] == "enrolled", "Project is not enrolled")
+    t = target(item)
+    node = project_node(t, root)
+    require(node and node["online"], "Project node offline or missing")
+    path = t["enrollment"] + ".json"
+    request = json.loads((root / "sandbox-gate" / path).read_text())
+    verify_receipts(request, root)
+    key = json.loads((root / "sandbox-bootstrap" / path).read_text())["keys"]["ssh"]
+    admin = json.loads((root / "sandbox-preauth" / path).read_text())
+    require(admin.get("ssh") == key, "No matching controller host pin. Check the image version.")
+    require(re.fullmatch(r"ssh-mldsa44-ed25519 [A-Za-z0-9+/]+=*", key), "Invalid host key")
+    ips = [ipaddress.ip_address(ip) for ip in node["ips"] if ":" not in ip]
+    require(len(ips) == 1 and ips[0] in ipaddress.ip_network("100.64.0.0/10"), "Invalid overlay address")
+    print(ips[0], key)
+
+
+def manage_project(name, destroy, revision, export=False):
     project_name(name)
     items = [i for i in projects() if i["project"] == name]
     require(len(items) == 1, "Expected exactly one active project. Check sudo sandbox list")
     item = items[0]
+    if export:
+        return ssh_info(item)
     print(f"{name}  {item['status']}  {item['job']}  resources={item.get('resources', {})}", flush=True)
     require(item["status"] in ("enrolled", "destroying"),
             "Incomplete enrollment. Inspect the job and cloud inventory manually")
@@ -816,6 +835,7 @@ def build_report(revision):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--ssh-info-project", help=argparse.SUPPRESS)
     mode.add_argument("--status-project", help=argparse.SUPPRESS)
     mode.add_argument("--destroy-project", help=argparse.SUPPRESS)
     mode.add_argument("--list-projects", action="store_true", help=argparse.SUPPRESS)
@@ -879,6 +899,8 @@ def main():
         for unit in ("image-build", "image-publish"):
             state = read("systemctl", "show", "-p", "ActiveState", "--value", unit)
             require(state in ("inactive", "failed"), f"{unit} is busy")
+        if args.ssh_info_project is not None:
+            return manage_project(args.ssh_info_project, False, revision, export=True)
         if args.status_project is not None or args.destroy_project is not None:
             return manage_project(args.status_project or args.destroy_project, args.destroy_project is not None, revision)
         if args.test_enrollment is not None:

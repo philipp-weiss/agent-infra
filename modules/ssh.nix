@@ -1,6 +1,8 @@
 { config, lib, ... }:
 let
   cfg = config.agentSandbox.ssh;
+  project =
+    (config.agentEnrollment.role or "disabled") == "client" && config.services.tailscale.enable;
   keys =
     role:
     lib.mkOption {
@@ -41,7 +43,7 @@ in
       {
         assertion =
           config.agentSandbox.enable
-          && config.agentSandbox.headscale.enable
+          && (config.agentSandbox.headscale.enable || project)
           && cfg.adminKeys != [ ]
           && cfg.devKeys != [ ];
         message = "Sandbox SSH requires the sandbox, Headscale and keys for both accounts.";
@@ -52,7 +54,7 @@ in
     users.users.dev.openssh.authorizedKeys.keys = cfg.devKeys;
 
     # Require successful enrollment and role verification before accepting logins.
-    systemd.services.sshd = {
+    systemd.services.sshd = lib.mkIf (!project) {
       requires = [ "sandbox-enroll.service" ];
       after = [ "sandbox-enroll.service" ];
     };

@@ -99,11 +99,14 @@ class Registration(unittest.TestCase):
         with tempfile.TemporaryDirectory(dir=self.root) as tmp, patch.dict(
                 os.environ, STATE_DIRECTORY=tmp), patch.object(p, "command", local):
             directory = Path(tmp)
+            os.environ["PROJECT_TAILSCALE_SOCKET"] = str(directory / "tailscaled.sock")
+            self.daemon = h.subprocess.Popen(h.daemon_args(directory, True), stderr=h.subprocess.DEVNULL)
+            self.addCleanup(self.daemon.terminate)
             def persist(req, blob):
                 job = dict(job=req["job"], expires=req["expires"], server=req["server"],
                            interface="lo", peer="10.247.93.3")
-                proof, self.daemon = h.register(job, blob, age, directory, "http://127.0.0.1:8080")
-                self.addCleanup(self.daemon.terminate)
+                proof, daemon = h.register(job, blob, age, directory, "http://127.0.0.1:8080")
+                self.assertIsNone(daemon)
                 return proof
             p.issue(self.req, self.keys, self.root, persist, self.inspect, project="demo")
             node, = p.nodes()

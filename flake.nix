@@ -226,7 +226,7 @@
             }
             ''
               ${publisher}/bin/sandbox-image --help
-              ${pkgs.openssh}/bin/ssh-keygen -q -t mldsa44-ed25519 -N "" -f "$PWD/host"
+              ${pkgs.openssh}/bin/ssh-keygen -q -t mldsa44-ed25519 -C "" -N "" -f "$PWD/host"
               sed "s|^HostKey .*|HostKey $PWD/host|i" \
                 ${
                   self.nixosConfigurations.control-01.config.environment.etc."ssh/sshd_config".source
@@ -240,6 +240,71 @@
               grep -Fx 'ForceCommand /run/wrappers/bin/sudo -n ${publisher}/bin/sandbox-image --preview' image-preview
               grep -Fx 'PermitTTY no' image-preview
               grep -Fx 'DisableForwarding yes' image-preview
+              sed "s|^HostKey .*|HostKey $PWD/host|i" \
+                ${imageHost.config.environment.etc."ssh/sshd_config".source} > project_config
+              ${pkgs.openssh}/bin/sshd -T -f project_config -o ListenAddress=100.64.0.4 > project_settings
+              grep -Fx 'ListenAddress 100.64.0.4:22' project_settings
+              test "$(grep -c '^ListenAddress ' project_settings)" = 1
+              grep -Fx 'AuthenticationMethods publickey,publickey' project_settings
+              grep -Fx 'PermitRootLogin no' project_settings
+              grep -Fx 'AllowUsers admin@100.64.0.1' project_settings
+              grep -Fx 'AllowUsers dev' project_settings
+              shellcheck ${./agent-ssh}
+              cat >tailscale <<'MOCK'
+              #!${pkgs.bash}/bin/bash
+              case "$1" in
+                wait) exit 0 ;;
+                debug) echo '{"ControlURL":"https://headscale.pweiss.org","RunSSH":false,"RouteAll":false,"CorpDNS":false}' ;;
+                status) echo '{"BackendState":"Running","Self":{"Tags":["tag:sandbox"],"PublicKey":"nodekey:demo","TailscaleIPs":["100.64.0.4"]}}' ;;
+              esac
+              MOCK
+              cat >ip <<'MOCK'
+              #!${pkgs.bash}/bin/bash
+              echo '[{"addr_info":[{"local":"100.64.0.4"}]}]'
+              MOCK
+              chmod +x tailscale ip
+              sed -e "s|^ts=.*|ts=$PWD/tailscale|" -e "s|^/nix/store/[^ ]*/bin/ip |$PWD/ip |" \
+                -e "s|/var/lib/sandbox-client/enrolled|$PWD/enrolled|" \
+                -e 's|^exec /nix/store/[^ ]*/bin/sshd |echo |' \
+                ${imageHost.config.systemd.services.sshd.serviceConfig.ExecStart} > startup
+              echo '{"node_key":"nodekey:demo","ips":["100.64.0.4"]}' > enrolled
+              bash startup | grep -F 'ListenAddress=100.64.0.4'
+              echo '{"node_key":"nodekey:other","ips":["100.64.0.4"]}' > enrolled
+              if bash startup; then exit 1; fi
+              export HOME="$PWD/home"
+              mkdir -p "$HOME" client
+              cp ${./agent-ssh} agent-ssh
+              cp ${./client/ssh_config} client/ssh_config
+              export PATH="${pkgs.openssh}/bin:$PATH"
+              mkdir mock
+              cat >mock/ssh <<'MOCK'
+              #!${pkgs.bash}/bin/bash
+              if [[ "$*" == *"control sudo -n sandbox ssh-info "* ]]; then
+                echo "100.64.0.4 $(cut -d " " -f1,2 host.pub)"
+                echo fetched >> calls
+              else
+                exec ${pkgs.openssh}/bin/ssh -G "$@"
+              fi
+              MOCK
+              chmod +x mock/ssh
+              PATH="$PWD/mock:$PATH" bash agent-ssh playground > dev-settings
+              PATH="$PWD/mock:$PATH" bash agent-ssh --admin playground > admin-settings
+              test "$(wc -l < calls)" = 1
+              grep -Fx 'user dev' dev-settings
+              grep -Fx 'user admin' admin-settings
+              grep -Fx 'hostname 100.64.0.4' dev-settings
+              grep -Fx 'stricthostkeychecking true' dev-settings
+              grep -Fx 'forwardagent no' dev-settings
+              ssh-keygen -q -t mldsa44-ed25519 -C "" -N "" -f changed
+              sed "s|^HostKey .*|HostKey $PWD/changed|i" project_config > changed_config
+              if command ssh -F client/ssh_config -o BatchMode=yes \
+                -o "ProxyCommand=${pkgs.openssh}/bin/sshd -i -e -f $PWD/changed_config" \
+                -o HostKeyAlias=100.64.0.4 -o "UserKnownHostsFile=$HOME/.ssh/agent-infra-projects/playground" \
+                sandbox-dev true 2>rejection; then exit 1; fi
+              grep -F 'REMOTE HOST IDENTIFICATION HAS CHANGED' rejection
+              echo '10.77.0.1 invalid key' > "$HOME/.ssh/agent-infra-projects/playground"
+              if PATH="$PWD/mock:$PATH" bash agent-ssh playground; then exit 1; fi
+              if PATH="$PWD/mock:$PATH" bash agent-ssh ../escape; then exit 1; fi
               python3 -B ${./infra/image}/test_publish.py
               shellcheck ${./scripts/control-token} ${./scripts/sandbox-image} ${./infra/image}/*.sh
               bash ${./infra/image}/test-writer.sh ${./infra/image}/write-rescue.sh

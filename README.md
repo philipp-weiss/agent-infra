@@ -54,7 +54,7 @@ records. See [project creation](docs/sandbox-provisioning.md#create-one-project)
 before using `sudo sandbox create NAME --from JOB`. This retains a billable
 VM. Use `sudo sandbox status NAME` to check live ownership and connectivity
 to Headscale. See [project removal](docs/sandbox-provisioning.md#inspect-and-remove-a-project)
-before using `sudo sandbox destroy NAME`. SSH access is still pending.
+before using `sudo sandbox destroy NAME`. Project SSH requires an image built with the enrollment-gated SSH service.
 
 ### Controller provisioning preview
 
@@ -140,11 +140,10 @@ The image includes Herdr, Pi and the subagent extension. It uses a hybrid
 BIOS/UEFI disk with a growable ext4 root. The flake pins the build inputs.
 To compare another build with the same store output, run `nix build .#sandbox-image --rebuild --no-link`.
 
-This is an offline template. SSH and Tailscale are disabled and the image
-declares no age secrets. On boot, `sandbox-identity.service` generates missing
+The offline template contains no enrolled Tailscale state or age secrets.
+OpenSSH starts only after project enrollment. On boot, `sandbox-identity.service` generates missing
 hybrid age and SSH host keys locally. It preserves existing keys and fails
-if either key is unreadable or has the wrong type. A deployed clone still
-needs its own hostname, enrollment and access configuration.
+if either key is unreadable or has the wrong type. The controller assigns the project name during Headscale enrollment.
 Keep the original image unbooted. Use a disposable overlay for local tests.
 
 Only `control-01` installs the publisher. From its admin shell run
@@ -233,6 +232,8 @@ of Git, the Nix store and terminal history. The project explicitly pairs the Yub
 plugin descriptor with its hybrid `age1tagpq1` recipient. Forks must replace
 both public files before encrypting anything.
 
+### Manual profile installation (separate from sandbox create)
+
 For unattended first boot, initialize identities on the VM before activating
 the enrolled configuration. From an authenticated installer with a fresh
 clone mounted at `/mnt`, run the same initializer as root on the target.
@@ -281,7 +282,7 @@ Use a fresh key for a replacement VM. Never clone enrolled client state.
 
 ## SSH authentication
 
-SSH remains disabled on the sandbox template. The shared policy requires ML-KEM-768 + X25519 key exchange and
+Fresh clones have no SSH listener. The shared policy requires ML-KEM-768 + X25519 key exchange and
 an ML-DSA-44 + Ed25519 host signature. Verify each host fingerprint over
 the authenticated installation channel before trusting it.
 
@@ -314,10 +315,25 @@ the agent early. OpenSSH can cache both identities, including the FIDO
 handle. New authentications still require hardware verification and touch.
 No SSH connections are multiplexed or agents forwarded.
 
-Before connecting, configure private name resolution for the sandbox and
-verify the hybrid public host keys through the provider console. Put the
-verified full public keys in `~/.ssh/known_hosts_agent_infra`, one line per
-host prefixed by its hostname. Unknown or changed host keys are rejected.
+For a newly provisioned project, connect from WSL with the project name.
+
+```bash
+./agent-ssh playground
+./agent-ssh --admin playground
+```
+
+The default account is `dev`. The first connection requires the management
+WireGuard link and the existing verified `control-01` pin in
+`~/.ssh/known_hosts_agent_infra`. The helper authenticates to the controller
+once to retrieve the verified host key and overlay IPv4 address. Expect
+separate controller and sandbox authentication prompts the first time.
+The two project roles share the pin in `~/.ssh/agent-infra-projects/PROJECT`.
+Subsequent connections use the cached record and require only the agent
+tailnet. A changed key fails closed. After a deliberate replacement, check
+`sudo sandbox status PROJECT` and `sudo sandbox ssh-info PROJECT` on the
+controller before moving the old pin aside and reconnecting. Never accept
+an unexplained host-key change.
+
 Use `ssh -G -F client/ssh_config sandbox-dev` to inspect settings offline.
 
 ## Local SSH authentication test

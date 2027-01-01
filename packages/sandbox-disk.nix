@@ -5,7 +5,14 @@ let
   closure = pkgs.closureInfo { rootPaths = [ system ]; };
   efiGrub = pkgs.grub2.override { efiSupport = true; };
 in
-assert !config.services.openssh.enable && !config.services.tailscale.enable;
+assert config.services.openssh.enable && !config.services.openssh.openFirewall;
+assert config.services.tailscale.enable && !config.services.tailscale.openFirewall;
+assert config.services.tailscale.authKeyFile == null && !config.services.openssh.generateHostKeys;
+assert config.systemd.services.sshd.wantedBy == [ ];
+assert
+  config.systemd.services.sshd.unitConfig.ConditionPathExists == "/var/lib/sandbox-client/enrolled";
+assert config.networking.firewall.interfaces.tailscale0.allowedTCPPorts == [ 22 ];
+assert !(builtins.elem 22 config.networking.firewall.allowedTCPPorts);
 assert config.age.secrets == { };
 pkgs.runCommand "sandbox-disk"
   {

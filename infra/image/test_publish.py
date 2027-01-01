@@ -238,6 +238,31 @@ class Publication(unittest.TestCase):
                 with patch.object(p, "read", return_value=json.dumps([node | changes])), self.assertRaises(RuntimeError):
                     p.project_node(t, root)
 
+    def test_ssh_export(self):
+        item, _ = self.project_fixture()
+        job = item["enrollment"]
+        key = "ssh-mldsa44-ed25519 AAAA"
+        request = dict(job=job, server=5, expires=123)
+        public = dict(job=dict(request, interface="enp7s0", peer=p.PEER),
+                      keys=dict(age="age1pq1abc", ssh=key))
+        with tempfile.TemporaryDirectory() as tmp, patch.object(p, "project_node") as node, \
+                patch("sys.stdout", new_callable=io.StringIO) as output:
+            root = Path(tmp)
+            for directory, data in (("sandbox-gate", request), ("sandbox-bootstrap", public),
+                                    ("sandbox-preauth", dict(ssh=key))):
+                (root / directory).mkdir()
+                (root / directory / (job + ".json")).write_text(json.dumps(data))
+            node.return_value = dict(online=True, ips=["100.64.0.4", "fd7a::4"])
+            p.ssh_info(item, root)
+            self.assertEqual(output.getvalue(), "100.64.0.4 " + key + "\n")
+            node.return_value["ips"] = ["10.77.0.1"]
+            with self.assertRaisesRegex(RuntimeError, "overlay"):
+                p.ssh_info(item, root)
+            node.return_value["ips"] = ["100.64.0.4"]
+            (root / "sandbox-preauth" / (job + ".json")).write_text("{}")
+            with self.assertRaisesRegex(RuntimeError, "host pin"):
+                p.ssh_info(item, root)
+
     def test_manage_project(self):
         item, call = self.project_fixture()
         with tempfile.TemporaryDirectory() as tmp, patch.object(p, "read", return_value="1"), \

@@ -100,7 +100,7 @@ def issue(req, keys, directory, deliver, inspect=gate.inspect, project=None):
                      and not node.get("approved_routes"), "Unexpected Headscale identity or routes")
         info.update(node=node["id"], ips=result["ips"])
         if project:
-            info.update(project=project, status="enrolled")
+            info.update(project=project, status="enrolled", ssh=keys["ssh"])
             marker.write_text(json.dumps(info))
             keep = True
     finally:

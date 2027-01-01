@@ -315,10 +315,29 @@ Inspect both after interruption. Servers and firewalls may remain even
 on failure. Check the job labels before manual recovery. An existing
 record blocks duplicate creation until verified teardown.
 
-The userspace Tailscale client resumes from root-only state under
-`/var/lib/sandbox-client` after reboot. Never publish an enrolled disk as
-a base image. SSH remains closed. Project credentials, workload activation
-and interactive access are future steps.
+Persistent projects enroll through the system Tailscale daemon. The clone
+records its node key and addresses under `/var/lib/sandbox-client` after
+the second exchange. Never use an enrolled disk as a base image.
+
+### Project SSH
+
+Only new images include the SSH service and only new enrollments have
+a host key stored in the controller's root-owned receipt. Existing VMs
+require a separately planned replacement or migration.
+
+OpenSSH checks the Headscale URL, tag, node key and assigned addresses
+before binding the overlay IPv4 address on `tailscale0`. The NixOS
+firewall permits TCP 22 only on that interface. Admin login is restricted
+to the configured workstation address. Both roles require hybrid and FIDO
+signatures. The controller exports the pin only for an enrolled, online
+node with matching receipts. See [WSL access](../README.md#workstation-ssh-client).
+
+From WSL, verify the account and follow service logs on the new project.
+
+```bash
+./agent-ssh playground id
+./agent-ssh --admin playground sudo journalctl -f -u sshd -u tailscaled -u sandbox-bootstrap
+```
 
 ### Provisioning design and remaining work
 
